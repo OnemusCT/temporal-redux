@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -21,6 +22,8 @@ class CheckStorylineMenu(BaseCommandMenu):
 
     def get_command(self) -> EventCommand:
         storyline_val = self.storyline_value.get_value()
+        if storyline_val is None:
+            raise CommandError("Invalid Storyline Value")
         return EventCommand.if_storyline_counter_lt(storyline_val, 0)
 
     def apply_arguments(self, command: int, args: list):

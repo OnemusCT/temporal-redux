@@ -10,7 +10,6 @@ class EventCommandType(Enum):
     BYTE_MATH = "Byte Math"
     CHANGE_LOCATION = "Change Location"
     CHECK_BUTTON = "Check Button"
-    CHECK_INVENTORY = "Check Inventory"
     CHECK_PARTY = "Check Party"
     CHECK_RESULT = "Check Result"
     CHECK_STORYLINE = "Check Storyline"

@@ -32,29 +32,34 @@ class BaseCommandMenu:
         """Return new string text if the user changed it, else None."""
         return None
 
+    def apply_arguments(self, command: int, args: list) -> None:
+        """Populate menu widgets from an existing command's arguments."""
+        pass
+
+    def _live_line_edits(self) -> list[ValidatingLineEdit]:
+        return [
+            val for val in self.__dict__.values()
+            if isinstance(val, ValidatingLineEdit)
+        ]
+
     def safe_get_command(self):
         """Get the command, handling any errors."""
         try:
             if not self.validate():
-                return None
+                raise CommandError("Invalid input")
             return self.get_command()
         except CommandError as e:
-            # Find all ValidatingLineEdit widgets and set their tooltips
-            widget = self.command_widget()
+            edits = self._live_line_edits()
             error_shown = False
-            for child in widget.findChildren(ValidatingLineEdit):
-                if child.get_value() is None:
-                    child.set_error(str(e))
+            for edit in edits:
+                if edit.isVisible() and edit.get_value() is None:
+                    edit.set_error(str(e))
                     error_shown = True
-            # If no specific field was invalid, set tooltip on first input
-            if not error_shown:
-                first_input = widget.findChild(ValidatingLineEdit)
-                if first_input:
-                    first_input.set_error(str(e))
+            if not error_shown and edits:
+                edits[0].set_error(str(e))
             return None
         except Exception as e:
-            # Handle unexpected errors similarly
-            first_input = self.command_widget().findChild(ValidatingLineEdit)
-            if first_input:
-                first_input.set_error(f"Unexpected error: {str(e)}")
+            edits = self._live_line_edits()
+            if edits:
+                edits[0].set_error(f"Unexpected error: {str(e)}")
             return None

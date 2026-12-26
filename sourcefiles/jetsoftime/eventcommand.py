@@ -610,6 +610,10 @@ class EventCommand:
                 print('Warning: Bad byte width.  Using 2.')
                 num_bytes = 2
                 cmd_id = 0x13
+        else:
+            raise ValueError(
+                f'Address 0x{address:06X} out of valid range [0x7F0000, 0x7F0400).'
+            )
 
         ret_cmd = event_commands[cmd_id].copy()
         ret_cmd.args = [offset, value, operator, bytes_jump]
@@ -1512,7 +1516,7 @@ class EventCommand:
             obj_id (int): Object ID to check
             jump_bytes (int): Number of bytes to jump if not visible
         """
-        return EventCommand.generic_two_arg(0x27, obj_id // 2, jump_bytes)
+        return EventCommand.generic_two_arg(0x27, obj_id * 2, jump_bytes)
 
     @staticmethod
     def check_in_battle(obj_id: int, jump_bytes: int) -> EventCommand:
@@ -1522,7 +1526,7 @@ class EventCommand:
             obj_id (int): Object ID to check
             jump_bytes (int): Number of bytes to jump if not in battle range
         """
-        return EventCommand.generic_two_arg(0x28, obj_id // 2, jump_bytes)
+        return EventCommand.generic_two_arg(0x28, obj_id * 2, jump_bytes)
 
     @staticmethod
     def mem_to_mem_compare(address1: int, address2: int, operation: Operation, 
@@ -1615,6 +1619,7 @@ class EventCommand:
     def pc_copy_imm_to_ext(val: int, ext_slot: int) -> 'EventCommand':
         ret = event_commands[0x3A].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [val, ext_slot]
         return ret
 
@@ -1622,6 +1627,7 @@ class EventCommand:
     def pc_copy_local_to_ext(local: int, ext_slot: int) -> 'EventCommand':
         ret = event_commands[0x3D].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [local, ext_slot]
         return ret
 
@@ -1629,6 +1635,7 @@ class EventCommand:
     def pc_copy_ext_to_local(ext_slot: int, local: int) -> 'EventCommand':
         ret = event_commands[0x3E].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [ext_slot, local]
         return ret
 
@@ -1636,6 +1643,7 @@ class EventCommand:
     def pc_bitset_ext(bit: int, ext_slot: int) -> 'EventCommand':
         ret = event_commands[0x45].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [bit, ext_slot]
         return ret
 
@@ -1643,6 +1651,7 @@ class EventCommand:
     def pc_bitclear_ext(bit: int, ext_slot: int) -> 'EventCommand':
         ret = event_commands[0x46].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [bit, ext_slot]
         return ret
 
@@ -1651,6 +1660,7 @@ class EventCommand:
                       jump_bytes: int) -> 'EventCommand':
         ret = event_commands[0x6E].copy()
         ret.arg_lens = [1, 1, 1, 1]
+        ret.num_args = 4
         ret.args = [lhs_ext, rhs_val, cmp_op, jump_bytes]
         return ret
 
@@ -1658,6 +1668,7 @@ class EventCommand:
     def pc_copy_party_to_local(party_slot: int, local: int) -> 'EventCommand':
         ret = event_commands[0x70].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [party_slot, local]
         return ret
 
@@ -1665,6 +1676,7 @@ class EventCommand:
     def pc_copy_ext16_to_local(ext_slot: int, local: int) -> 'EventCommand':
         ret = event_commands[0x74].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [ext_slot, local]
         return ret
 
@@ -1672,6 +1684,7 @@ class EventCommand:
     def pc_copy_local_to_ext16(local: int, ext_slot: int) -> 'EventCommand':
         ret = event_commands[0x78].copy()
         ret.arg_lens = [1, 1]
+        ret.num_args = 2
         ret.args = [local, ext_slot]
         return ret
 

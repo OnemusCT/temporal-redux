@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -20,11 +21,10 @@ class StringIndexMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            address = int(self.address.text(), 16)
-            return EventCommand.string_index(address)
-        except ValueError:
-            print("ERROR")
+        address = self.address.get_value()
+        if address is None:
+            raise CommandError("Invalid ROM Address")
+        return EventCommand.string_index(address)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

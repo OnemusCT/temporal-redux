@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -27,17 +28,16 @@ class ItemMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            item_id = int(self.item_id.text(), 16)
-            mode = self.mode.currentIndex()
-            if mode == 0:
-                return EventCommand.add_item(item_id)
-            elif mode == 1:
-                return EventCommand.remove_item(item_id)
-            else:
-                return EventCommand.check_item(item_id, 0)
-        except ValueError:
-            print("ERROR")
+        item_id = self.item_id.get_value()
+        if item_id is None:
+            raise CommandError("Invalid Item ID")
+        mode = self.mode.currentIndex()
+        if mode == 0:
+            return EventCommand.add_item(item_id)
+        elif mode == 1:
+            return EventCommand.remove_item(item_id)
+        else:
+            return EventCommand.check_item(item_id, 0)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

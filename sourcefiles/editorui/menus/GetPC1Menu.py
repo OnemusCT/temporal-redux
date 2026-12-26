@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -19,11 +20,13 @@ class GetPC1Menu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
+        address = self.address.get_value()
+        if address is None:
+            raise CommandError("Invalid Destination Address")
         try:
-            address = int(self.address.text(), 16)
             return EventCommand.get_pc1(address)
-        except ValueError:
-            print("ERROR")
+        except ValueError as e:
+            raise CommandError(str(e))
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

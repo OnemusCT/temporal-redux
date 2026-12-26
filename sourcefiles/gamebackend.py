@@ -104,7 +104,13 @@ class SnesBackend(GameBackend):
     def modify_string(self, loc_id: int, string_idx: int, new_ascii: str) -> None:
         from sourcefiles.jetsoftime.ctstrings import CTString
         event = self.get_script(loc_id)
-        event.strings[string_idx] = CTString.from_ascii(new_ascii)
+        if not (0 <= string_idx < len(event.strings)):
+            raise IndexError(f"String index {string_idx} out of range")
+        ct_str = CTString.from_ascii(new_ascii)
+        if not ct_str or ct_str[-1] != 0x00:
+            ct_str.append(0x00)
+        ct_str.compress()
+        event.strings[string_idx] = ct_str
         event.modified_strings = True
 
     @property

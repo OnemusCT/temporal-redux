@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -21,11 +22,10 @@ class AnimationLimiterMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            limit = int(self.limit.text(), 16)
-            return EventCommand.animation_limiter(limit)
-        except ValueError:
-            print("ERROR")
+        limit = self.limit.get_value()
+        if limit is None:
+            raise CommandError("Invalid Animation Limit")
+        return EventCommand.animation_limiter(limit)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

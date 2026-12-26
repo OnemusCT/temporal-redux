@@ -13,8 +13,6 @@ class CommandTreeView(QTreeView):
         self.setSelectionMode(QTreeView.SelectionMode.ExtendedSelection)
         self.drag_start_position = None
         self.drop_indicator_rect = None
-        self.drop_indicator_position = None
-        self.current_drop_index = None
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -129,18 +127,12 @@ class CommandTreeView(QTreeView):
     def updateDropIndicator(self, pos: QPoint, index: QModelIndex):
         """Update the drop indicator position"""
         rect = self.visualRect(index)
-        
         self.drop_indicator_rect = QRect(0, rect.bottom(), self.viewport().width(), 2)
-        self.drop_indicator_position = "below"
-            
-        self.current_drop_index = index
         self.viewport().update()
 
     def clearDropIndicator(self):
         """Clear the drop indicator"""
         self.drop_indicator_rect = None
-        self.drop_indicator_position = None
-        self.current_drop_index = None
         self.viewport().update()
 
     def paintEvent(self, event):

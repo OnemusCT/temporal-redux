@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -25,12 +26,14 @@ class GetItemQuantityMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
+        item_id = self.item_id.get_value()
+        store_addr = self.store_addr.get_value()
+        if item_id is None or store_addr is None:
+            raise CommandError("Invalid Item ID or Address")
         try:
-            item_id = int(self.item_id.text(), 16)
-            store_addr = int(self.store_addr.text(), 16)
             return EventCommand.get_item_quantity(item_id, store_addr)
-        except ValueError:
-            print("ERROR")
+        except ValueError as e:
+            raise CommandError(str(e))
 
     def apply_arguments(self, command: int, args: list):
         if len(args) >= 2:

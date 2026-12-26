@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 from editorui.lookups import pcs
@@ -37,17 +38,15 @@ class SpecialDialogMenu(BaseCommandMenu):
         self.char_id.setVisible(index == 1)
 
     def get_command(self) -> EventCommand:
-        try:
-            mode = self.mode.currentIndex()
-            if mode == 0:
-                return EventCommand.replace_characters()
-            elif mode == 1:
-                return EventCommand.rename_character(self.char_id.currentData())
-            else:
-                dialog_id = int(self.dialog_id.text(), 16)
-                return EventCommand.special_dialog(dialog_id)
-        except ValueError:
-            print("ERROR")
+        mode = self.mode.currentIndex()
+        if mode == 0:
+            return EventCommand.replace_characters()
+        elif mode == 1:
+            return EventCommand.rename_character(self.char_id.currentData())
+        dialog_id = self.dialog_id.get_value()
+        if dialog_id is None:
+            raise CommandError("Invalid Dialog ID")
+        return EventCommand.special_dialog(dialog_id)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

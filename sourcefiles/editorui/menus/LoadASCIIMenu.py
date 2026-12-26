@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -19,11 +20,10 @@ class LoadASCIIMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            index = int(self.index.text(), 16)
-            return EventCommand.load_ascii(index)
-        except ValueError:
-            print("ERROR")
+        index = self.index.get_value()
+        if index is None:
+            raise CommandError("Invalid ASCII Index")
+        return EventCommand.load_ascii(index)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

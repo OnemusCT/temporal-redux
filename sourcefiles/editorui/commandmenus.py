@@ -256,8 +256,8 @@ menu_mapping = {
         EventCommandSubtype.STRING_INDEX: StringIndexMenu(),
         EventCommandSubtype.TEXTBOX: TextboxMenu()
     },
-    EventCommandType: {
-        # EventCommandSubtype.COLOR_CRASH:
-        # EventCommandSubtype.UNKNOWN:
+    EventCommandType.UNKNOWN: {
+        EventCommandSubtype.COLOR_CRASH: UnassignedMenu(),
+        EventCommandSubtype.UNKNOWN: UnassignedMenu(),
     }
 }

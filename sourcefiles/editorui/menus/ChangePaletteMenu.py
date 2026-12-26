@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -19,11 +20,10 @@ class ChangePaletteMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            palette = int(self.palette.text(), 16)
-            return EventCommand.change_palette(palette)
-        except ValueError:
-            print("ERROR")
+        palette = self.palette.get_value()
+        if palette is None:
+            raise CommandError("Invalid Palette ID")
+        return EventCommand.change_palette(palette)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

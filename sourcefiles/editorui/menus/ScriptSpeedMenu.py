@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -19,11 +20,10 @@ class ScriptSpeedMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            speed = int(self.speed.text(), 16)
-            return EventCommand.script_speed(speed)
-        except ValueError:
-            print("ERROR")
+        speed = self.speed.get_value()
+        if speed is None:
+            raise CommandError("Invalid Script Speed")
+        return EventCommand.script_speed(speed)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:

@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QFileDialog, QDialog, QLineEdit, QMenu,
     QListWidget, QDialogButtonBox, QMessageBox
 )
-from PyQt6.QtCore import Qt, QModelIndex, QPoint, pyqtSlot
+from PyQt6.QtCore import Qt, QModelIndex, QPersistentModelIndex, QPoint, pyqtSlot
 from PyQt6.QtGui import QShortcut, QKeySequence
 
 from gamebackend import GameBackend, SnesBackend
@@ -145,14 +145,8 @@ def detect_backend(path: Path) -> GameBackend:
 @dataclass
 class ViewerState:
     """Holds the current state of the viewer"""
-    current_command: Optional[EventCommand] = None
-    current_address: Optional[int] = None
     backend: Optional[GameBackend] = None
-    selected_items: list[CommandItem] = None
-    file: Path = None
-
-    def __post_init__(self):
-        self.selected_items = []
+    file: Optional[Path] = None
 
 class EventViewer(QMainWindow):
     def __init__(self, rom_path: Path):
@@ -178,7 +172,32 @@ class EventViewer(QMainWindow):
         self._differ_window = None
         self._practice_state_window = None
 
+    def _has_unsaved_active_location(self) -> bool:
+        return (
+            self._active_location_id is not None
+            and not self.state.backend.is_read_only
+            and self.state.backend.is_script_modified(self._active_location_id)
+        )
+
+    def _confirm_leave_active_location(self) -> bool:
+        """If the active location has unsaved edits, prompt Save/Discard/Cancel.
+        Returns True if it is safe to leave, False if the user cancelled or Save failed."""
+        if not self._has_unsaved_active_location():
+            return True
+        active_idx = self._active_location_index()
+        active_name = self.location_selector.itemText(active_idx) if active_idx >= 0 else str(self._active_location_id)
+        choice = prompt_unsaved_changes(self, active_name)
+        if choice == UnsavedChangesChoice.CANCEL:
+            return False
+        if choice == UnsavedChangesChoice.SAVE:
+            return self._save_location(self._active_location_id)
+        self.state.backend.discard_script_changes(self._active_location_id)
+        return True
+
     def closeEvent(self, event):
+        if not self._confirm_leave_active_location():
+            event.ignore()
+            return
         self._log.close()
         super().closeEvent(event)
 
@@ -220,17 +239,20 @@ class EventViewer(QMainWindow):
 
         edit_menu = menubar.addMenu("Edit")
 
-        cut_action = edit_menu.addAction("Cut")
-        cut_action.setShortcut("Ctrl+X")
-        cut_action.triggered.connect(self.on_cut)
+        self._cut_action = edit_menu.addAction("Cut")
+        self._cut_action.setShortcut("Ctrl+X")
+        self._cut_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._cut_action.triggered.connect(self.on_cut)
 
-        copy_action = edit_menu.addAction("Copy")
-        copy_action.setShortcut("Ctrl+C")
-        copy_action.triggered.connect(self.on_copy)
+        self._copy_action = edit_menu.addAction("Copy")
+        self._copy_action.setShortcut("Ctrl+C")
+        self._copy_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._copy_action.triggered.connect(self.on_copy)
 
-        paste_action = edit_menu.addAction("Paste")
-        paste_action.setShortcut("Ctrl+V")
-        paste_action.triggered.connect(self.on_paste)
+        self._paste_action = edit_menu.addAction("Paste")
+        self._paste_action.setShortcut("Ctrl+V")
+        self._paste_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._paste_action.triggered.connect(self.on_paste)
 
         tools_menu = menubar.addMenu("Tools")
 
@@ -242,6 +264,8 @@ class EventViewer(QMainWindow):
 
     def on_open(self):
         """Handle Open menu action (SNES ROM, resources.bin, or extracted directory)"""
+        if not self._confirm_leave_active_location():
+            return
         path = _open_file_or_directory(self)
         if path:
             self.load_state(path)
@@ -289,22 +313,35 @@ class EventViewer(QMainWindow):
             return
         self._save_location(self.location_selector.currentData())
 
-    def _save_location(self, location_id: int) -> bool:
+    def _save_location(self, location_id: int, dest: Optional[Path] = None) -> bool:
         """Write location_id's script into the rom and to disk. Returns
         whether the save actually happened -- False if the tree/script
-        consistency check failed, in which case nothing was written."""
+        consistency check or write failed, in which case nothing was written."""
         is_match, discrepancies = self.compare_tree_with_script(location_id)
         if not is_match:
             print("Tree discrepancies found:")
             for d in discrepancies:
                 print(f"- {d}")
             print("Save cancelled")
+            QMessageBox.warning(
+                self,
+                "Save Cancelled",
+                "Tree view does not match script data; save cancelled.\n"
+                + "\n".join(discrepancies[:10]),
+            )
             return False
-        self.state.backend.write_script(location_id)
-        self.model.change_location(location_id)
-        self.tree.expandAll()
-        self.state.backend.save_to_file(self.state.file)
-        self._log.log_file_save(str(self.state.file))
+        target_path = dest if dest is not None else self.state.file
+        try:
+            self.state.backend.write_script(location_id)
+            self.model.change_location(location_id)
+            self.tree.expandAll()
+            self.state.backend.save_to_file(target_path)
+        except Exception as e:
+            QMessageBox.warning(self, "Save Failed", str(e))
+            return False
+        if dest is not None:
+            self.state.file = dest
+        self._log.log_file_save(str(target_path))
         return True
 
     def on_save_as(self):
@@ -322,23 +359,37 @@ class EventViewer(QMainWindow):
                 "SNES ROM Files (*.smc *.sfc);;All Files (*.*)"
             )
         if dest:
-            is_match, discrepancies = self.compare_tree_with_script()
-            if not is_match:
-                print("Tree discrepancies found:")
-                for d in discrepancies:
-                    print(f"- {d}")
-                print("Save cancelled")
-                return
             location_id = self.location_selector.currentData()
-            self.state.backend.write_script(location_id)
-            self.model.change_location(location_id)
-            self.tree.expandAll()
-            self.state.backend.save_to_file(Path(dest))
-            self._log.log_file_save(dest)
+            self._save_location(location_id, dest=Path(dest))
+
+    def _selected_col0_indexes(self) -> list[QModelIndex]:
+        """Return unique column-0 indexes for the current tree selection."""
+        return [
+            index for index in self.tree.selectionModel().selectedIndexes()
+            if index.column() == 0
+        ]
+
+    def _update_command_label(self, command: EventCommand) -> None:
+        command_info = [
+            str(command),
+            command.desc,
+            str(command.args),
+            str(command.arg_descs),
+        ]
+        self.command_label.setText('\n'.join(command_info))
+
+    def _populate_subgroups(self, command_type: EventCommandType) -> None:
+        self.command_subgroup_selector.blockSignals(True)
+        try:
+            self.command_subgroup_selector.clear()
+            for subtype in event_command_groupings.get(command_type, ()):
+                self.command_subgroup_selector.addItem(subtype.value, subtype)
+        finally:
+            self.command_subgroup_selector.blockSignals(False)
 
     def on_copy(self):
         """Handle Copy menu action"""
-        selected_indexes = self.tree.selectionModel().selectedIndexes()
+        selected_indexes = self._selected_col0_indexes()
         if not selected_indexes:
             return
             
@@ -348,27 +399,13 @@ class EventViewer(QMainWindow):
             [ActivityLog._cmd_dict(item.command) for item, _ in self._clipboard_data],
         )
 
-        # Validate tree state after copy
-        is_match, discrepancies = self.compare_tree_with_script()
-        if not is_match:
-            print("Tree discrepancies found:")
-            for d in discrepancies:
-                print(f"- {d}")
-
     def on_cut(self):
         """Handle Cut menu action"""
-        selected_indexes = self.tree.selectionModel().selectedIndexes()
+        selected_indexes = self._selected_col0_indexes()
         if not selected_indexes:
             return
             
         self._clipboard_data = self.model.cut_items(selected_indexes)
-        
-        # Validate tree state after cut
-        is_match, discrepancies = self.compare_tree_with_script()
-        if not is_match:
-            print("Tree discrepancies found:")
-            for d in discrepancies:
-                print(f"- {d}")
 
     def on_paste(self):
         """Handle Paste menu action"""
@@ -393,13 +430,6 @@ class EventViewer(QMainWindow):
             QMessageBox.warning(self, "Paste Failed", str(e))
             return
 
-        # Validate tree state after paste
-        is_match, discrepancies = self.compare_tree_with_script()
-        if not is_match:
-            print("Tree discrepancies found:")
-            for d in discrepancies:
-                print(f"- {d}")
-
     def setup_ui(self):
         """Initialize the UI components"""
         self.setWindowTitle("Chrono Trigger Event Editor")
@@ -412,7 +442,10 @@ class EventViewer(QMainWindow):
         
         # Create UI components
         self.create_location_selector()
-        self.create_command_tree() 
+        self.create_command_tree()
+        self.tree.addAction(self._cut_action)
+        self.tree.addAction(self._copy_action)
+        self.tree.addAction(self._paste_action)
         self.create_command_editor()
         
         # Layout setup
@@ -461,14 +494,11 @@ class EventViewer(QMainWindow):
 
     def on_new_command_pressed(self):
         """Insert a Return command into the selected function or after the selected command."""
-        selected_rows = set(
-            index for index in self.tree.selectionModel().selectedIndexes()
-            if index.column() == 0
-        )
+        selected_rows = self._selected_col0_indexes()
         if len(selected_rows) != 1:
             return
 
-        current_index = next(iter(selected_rows))
+        current_index = selected_rows[0]
         current_item = current_index.internalPointer()
 
         if current_item.command is not None:
@@ -476,12 +506,16 @@ class EventViewer(QMainWindow):
             return
 
         func_item = current_item
+        if func_item.is_link or func_item.is_section_label:
+            return
         object_item = func_item.parent
         if object_item is None or object_item.parent is None:
             return
+        func_id = getattr(func_item, 'func_id', None)
+        if func_id is None:
+            return
 
         obj_id = self.model._root_item.children.index(object_item)
-        func_id = object_item.children.index(func_item)
 
         loc_id = self.location_selector.currentData()
         script = self.state.backend.get_script(loc_id)
@@ -516,34 +550,19 @@ class EventViewer(QMainWindow):
 
     def on_delete_pressed(self):
         """Delete all currently selected commands"""
-        selected_rows = [index for index in self.tree.selectionModel().selectedIndexes()
-                         if index.column() == 0]
+        selected_rows = self._selected_col0_indexes()
         if not selected_rows:
             return
 
         self.model.cut_items(selected_rows)
-
-        is_match, discrepancies = self.compare_tree_with_script()
-        if not is_match:
-            print("Tree discrepancies found:")
-            for d in discrepancies:
-                print(f"- {d}")
-        else:
-            print("No discrepancies found")
             
     def on_insert_pressed(self):
         """Insert a new command after the currently selected one"""
-        # Get unique rows by filtering for column 0
-        selected_rows = set(index for index in self.tree.selectionModel().selectedIndexes() 
-                          if index.column() == 0)
-        if not selected_rows:
+        selected_rows = self._selected_col0_indexes()
+        if len(selected_rows) != 1:
             return
             
-        # Only allow insert when a single item is selected
-        if len(selected_rows) > 1:
-            return
-            
-        current_index = next(iter(selected_rows))
+        current_index = selected_rows[0]
         if not current_index.isValid():
             return
             
@@ -551,30 +570,27 @@ class EventViewer(QMainWindow):
         current_item = current_index.internalPointer()
         parent_item = current_item.parent
         
-        if parent_item is None:
+        if parent_item is None or current_item.command is None:
             return
             
-        # Get insert position (after current item)
-        insert_pos = parent_item.children.index(current_item) + 1
-        
         # Create default command (Return - 0x00)
         default_command = event_commands[0].copy()
         
         # Calculate address for new command
-        current_addr = current_item.address  if current_item.address else 0
+        current_addr = current_item.address if current_item.address is not None else 0
         new_addr = current_addr + len(current_item.command)
         
-        # Get parent index for model
-        parent_index = self.model.parent(current_index)
+        # Inserting on a conditional inserts as its first child (consistent
+        # across empty and non-empty conditionals, and matching paste/drop).
+        if current_item.command.command in EventCommand.conditional_commands:
+            parent_index = current_index
+            insert_pos = 0
+        else:
+            parent_index = self.model.parent(current_index)
+            insert_pos = parent_item.children.index(current_item) + 1
         
         # Insert the new command
         self.model.insert_command(parent_index, insert_pos, default_command, new_addr)
-
-        is_match, discrepancies = self.compare_tree_with_script()
-        if not is_match:
-            print("Tree discrepancies found:")
-            for d in discrepancies:
-                print(f"- {d}")
 
     def _create_tree_with_search(self) -> QWidget:
         container = QWidget()
@@ -615,11 +631,11 @@ class EventViewer(QMainWindow):
         vbox.addWidget(self.tree)
         return container
 
-    def _collect_search_matches(self, query: str) -> list[QModelIndex]:
+    def _collect_search_matches(self, query: str) -> list[QPersistentModelIndex]:
         if not query:
             return []
         q = query.lower()
-        matches: list[QModelIndex] = []
+        matches: list[QPersistentModelIndex] = []
 
         def walk(parent: QModelIndex) -> None:
             for row in range(self.model.rowCount(parent)):
@@ -630,13 +646,17 @@ class EventViewer(QMainWindow):
                     if not hit:
                         hit = q in (item.name or '').lower()
                     if hit:
-                        matches.append(idx)
+                        matches.append(QPersistentModelIndex(idx))
                 walk(idx)
 
         walk(QModelIndex())
         return matches
 
-    def _navigate_to_match(self, idx: QModelIndex) -> None:
+    def _navigate_to_match(self, idx: QModelIndex | QPersistentModelIndex) -> None:
+        if isinstance(idx, QPersistentModelIndex):
+            idx = QModelIndex(idx)
+        if not idx.isValid():
+            return
         ancestors: list[QModelIndex] = []
         p = idx.parent()
         while p.isValid():
@@ -646,6 +666,14 @@ class EventViewer(QMainWindow):
             self.tree.expand(anc)
         self.tree.setCurrentIndex(idx)
         self.tree.scrollTo(idx)
+
+    def _refresh_search_results_if_stale(self) -> None:
+        if any(not idx.isValid() for idx in self._search_results):
+            self._search_results = self._collect_search_matches(self.search_box.text())
+            if self._search_results:
+                self._search_index = min(self._search_index, len(self._search_results) - 1)
+            else:
+                self._search_index = 0
 
     def _on_search_changed(self, text: str) -> None:
         self._search_results = self._collect_search_matches(text)
@@ -658,14 +686,18 @@ class EventViewer(QMainWindow):
             self.search_label.setText("0 / 0")
 
     def _on_search_next(self) -> None:
+        self._refresh_search_results_if_stale()
         if not self._search_results:
+            self.search_label.setText("0 / 0")
             return
         self._search_index = (self._search_index + 1) % len(self._search_results)
         self.search_label.setText(f"{self._search_index + 1} / {len(self._search_results)}")
         self._navigate_to_match(self._search_results[self._search_index])
 
     def _on_search_prev(self) -> None:
+        self._refresh_search_results_if_stale()
         if not self._search_results:
+            self.search_label.setText("0 / 0")
             return
         self._search_index = (self._search_index - 1) % len(self._search_results)
         self.search_label.setText(f"{self._search_index + 1} / {len(self._search_results)}")
@@ -730,6 +762,7 @@ class EventViewer(QMainWindow):
             self.command_group_selector.addItem(cmd_type.value, cmd_type)
             
         self.command_group_selector.currentIndexChanged.connect(self.on_command_group_changed)
+        self.command_subgroup_selector.currentIndexChanged.connect(self.on_command_subgroup_changed)
         
         # Command menu
         self.command_menu = UnassignedMenu()
@@ -754,12 +787,7 @@ class EventViewer(QMainWindow):
     @pyqtSlot("QItemSelection", "QItemSelection")
     def on_command_selected(self, selected, deselected):
         """Handle command selection changes"""
-        # Get unique rows by filtering for column 0
-        selected_rows = set(index for index in self.tree.selectionModel().selectedIndexes() 
-                          if index.column() == 0)
-        
-        # Clear the state's selected items
-        self.state.selected_items = []
+        selected_rows = self._selected_col0_indexes()
         
         # Update button states based on selection
         has_selection = len(selected_rows) > 0
@@ -784,34 +812,38 @@ class EventViewer(QMainWindow):
             self.update_command_menu(cm.menu_mapping[EventCommandType.UNASSIGNED][EventCommandSubtype.UNASSIGNED])
             
             # Update command info display for multiple selection
-            selected_commands = []
-            for index in selected_rows:
-                item = index.internalPointer()
-                if item.command:
-                    selected_commands.append(str(item.command))
-                    self.state.selected_items.append(item)
-                    
+            selected_commands = [
+                str(index.internalPointer().command)
+                for index in selected_rows
+                if index.internalPointer().command
+            ]
             self.command_label.setText("Multiple commands selected:\n" + "\n".join(selected_commands))
             return
             
         # Single selection handling
-        item = next(iter(selected_rows)).internalPointer()
+        item = selected_rows[0].internalPointer()
         if not item.command:
-            # Enable New Command for function nodes (depth 2: parent=object, grandparent=root)
-            is_function_node = (item.parent is not None and item.parent.parent is not None)
+            # Disable command-only actions for non-command nodes; allow Delete
+            # only on Object nodes (top-level children of root).
+            is_object_node = (item.parent is not None and item.parent == self.model._root_item)
+            is_function_node = (
+                item.parent is not None
+                and item.parent.parent is not None
+                and hasattr(item, 'func_id')
+                and not item.is_link
+            )
+            self.update_button.setEnabled(False)
+            self.insert_button.setEnabled(False)
+            self.delete_button.setEnabled(is_object_node)
             self.new_command_button.setEnabled(is_function_node)
+            self.command_label.setText("")
+            if hasattr(self, 'command_layout'):
+                self.update_command_menu(
+                    cm.menu_mapping[EventCommandType.UNASSIGNED][EventCommandSubtype.UNASSIGNED]
+                )
             return
 
-        self.state.selected_items = [item]
-        
-        # Update command info display
-        command_info = [
-            str(item.command),
-            item.command.desc,
-            str(item.command.args),
-            str(item.command.arg_descs)
-        ]
-        self.command_label.setText('\n'.join(command_info))
+        self._update_command_label(item.command)
         
         # Enable buttons for single command selection
         self.update_button.setEnabled(True)
@@ -822,17 +854,22 @@ class EventViewer(QMainWindow):
         if item.command.command_type:
             type_index = self.command_group_selector.findText(item.command.command_type.value)
             if type_index != -1:
-                self.command_group_selector.setCurrentIndex(type_index)
-                self.command_subgroup_selector.clear()
-                
-                for subtype in event_command_groupings[item.command.command_type]:
-                    self.command_subgroup_selector.addItem(subtype.value)
-                    
+                self.command_group_selector.blockSignals(True)
+                try:
+                    self.command_group_selector.setCurrentIndex(type_index)
+                finally:
+                    self.command_group_selector.blockSignals(False)
+
+                self._populate_subgroups(item.command.command_type)
                 subtype_index = self.command_subgroup_selector.findText(
                     item.command.command_subtype.value
                 )
                 if subtype_index != -1:
-                    self.command_subgroup_selector.setCurrentIndex(subtype_index)
+                    self.command_subgroup_selector.blockSignals(True)
+                    try:
+                        self.command_subgroup_selector.setCurrentIndex(subtype_index)
+                    finally:
+                        self.command_subgroup_selector.blockSignals(False)
 
                 # Update command menu
                 command_type = item.command.command_type
@@ -845,7 +882,7 @@ class EventViewer(QMainWindow):
                 self.command_menu.set_address(item.address)
                 self.command_menu.apply_arguments(item.command.command, item.command.args)
 
-                if item.command.args:
+                if item.command.command in EventCommand.str_commands and item.command.args:
                     string_idx = item.command.args[0]
                     loc_id = self.location_selector.currentData()
                     event = self.state.backend.get_script(loc_id)
@@ -853,6 +890,18 @@ class EventViewer(QMainWindow):
                         from jetsoftime.ctstrings import CTString
                         text = CTString.ct_bytes_to_ascii(bytes(event.strings[string_idx]))
                         self.command_menu.apply_string(text)
+        else:
+            self.command_group_selector.blockSignals(True)
+            try:
+                unassigned_idx = self.command_group_selector.findData(EventCommandType.UNASSIGNED)
+                if unassigned_idx != -1:
+                    self.command_group_selector.setCurrentIndex(unassigned_idx)
+            finally:
+                self.command_group_selector.blockSignals(False)
+            self._populate_subgroups(EventCommandType.UNASSIGNED)
+            self.update_command_menu(
+                cm.menu_mapping[EventCommandType.UNASSIGNED][EventCommandSubtype.UNASSIGNED]
+            )
 
 
     def _active_location_index(self) -> int:
@@ -874,20 +923,9 @@ class EventViewer(QMainWindow):
         if location_id is None:
             return
 
-        if (self._active_location_id is not None
-                and not self.state.backend.is_read_only
-                and self.state.backend.is_script_modified(self._active_location_id)):
-            active_name = self.location_selector.itemText(self._active_location_index())
-            choice = prompt_unsaved_changes(self, active_name)
-            if choice == UnsavedChangesChoice.CANCEL:
-                self._revert_location_selector_to_active()
-                return
-            if choice == UnsavedChangesChoice.SAVE:
-                if not self._save_location(self._active_location_id):
-                    self._revert_location_selector_to_active()
-                    return
-            else:  # DISCARD
-                self.state.backend.discard_script_changes(self._active_location_id)
+        if not self._confirm_leave_active_location():
+            self._revert_location_selector_to_active()
+            return
 
         self._log.log_location_change(location_id)
         self.search_box.blockSignals(True)
@@ -991,25 +1029,28 @@ class EventViewer(QMainWindow):
             return
         self.tree.expandAll()
 
-    def update_command_tree(self, items: list[CommandItem]):
-        """Update the command tree with new items"""
-        new_root = CommandItem(name="Root", children=items)
-        self.model.replace_items(new_root)
-
     @pyqtSlot()
     def on_update_command(self):
         """Handle command updates"""
+        current_index = self.tree.currentIndex()
+        if not current_index.isValid():
+            return
+        current_item = current_index.internalPointer()
+        if current_item is None or current_item.command is None:
+            return
         try:
             self.command_menu.set_platform(self.state.backend.platform)
-            new_command = self.command_menu.get_command()
-            if new_command.command == 0x1:
+            self.command_menu.set_address(current_item.address)
+            new_command = self.command_menu.safe_get_command()
+            if new_command is None or new_command.command == 0x1:
                 return
                 
-            current_item = self.tree.currentIndex().internalPointer()
             self.model.update_command(current_item, new_command)
 
             modified_str = self.command_menu.get_modified_string()
-            if modified_str is not None and new_command.args:
+            if (modified_str is not None
+                    and new_command.command in EventCommand.str_commands
+                    and new_command.args):
                 loc_id = self.location_selector.currentData()
                 string_idx = new_command.args[0]
                 try:
@@ -1020,31 +1061,25 @@ class EventViewer(QMainWindow):
                 except Exception as e:
                     print(f"String update failed: {e}")
 
+            updated_idx = self.tree.currentIndex()
+            if updated_idx.isValid() and updated_idx.internalPointer().command is not None:
+                self._update_command_label(updated_idx.internalPointer().command)
             self.tree.viewport().update()
-
-            is_match, discrepancies = self.compare_tree_with_script()
-            if not is_match:
-                print("Tree discrepancies found:")
-                for d in discrepancies:
-                    print(f"- {d}")
         except Exception as e:
             print(e)
 
     @pyqtSlot(int)
     def on_command_group_changed(self, index: int):
         """Handle command group selection changes"""
-        self.command_subgroup_selector.clear()
         command_type = self.command_group_selector.itemData(index)
-        
-        if command_type in event_command_groupings:
-            for subtype in event_command_groupings[command_type]:
-                self.command_subgroup_selector.addItem(subtype.value, subtype)
+        self._populate_subgroups(command_type)
                 
         if self.command_subgroup_selector.count() > 0:
-            self.command_subgroup_selector.currentIndexChanged.connect(
-                self.on_command_subgroup_changed
-            )
             self.on_command_subgroup_changed(0)
+        else:
+            self.update_command_menu(
+                cm.menu_mapping[EventCommandType.UNASSIGNED][EventCommandSubtype.UNASSIGNED]
+            )
 
     @pyqtSlot(int)
     def on_command_subgroup_changed(self, index: int):
@@ -1055,8 +1090,19 @@ class EventViewer(QMainWindow):
         command_type = self.command_group_selector.currentData()
         command_subtype = self.command_subgroup_selector.itemData(index)
         
-        if command_type in cm.menu_mapping and command_subtype in cm.menu_mapping[command_type]:
-            self.update_command_menu(cm.menu_mapping[command_type][command_subtype])
+        menu = cm.menu_mapping.get(command_type, {}).get(
+            command_subtype,
+            cm.menu_mapping[EventCommandType.UNASSIGNED][EventCommandSubtype.UNASSIGNED],
+        )
+        self.update_command_menu(menu)
+        self.command_menu.set_platform(self.state.backend.platform)
+        current_index = self.tree.currentIndex()
+        current_addr = None
+        if current_index.isValid():
+            item = current_index.internalPointer()
+            if item is not None and item.command is not None:
+                current_addr = item.address
+        self.command_menu.set_address(current_addr)
 
     def _save_expansion_state(self) -> list[list[int]]:
         """Return row-path lists for every currently expanded tree node."""
@@ -1086,12 +1132,14 @@ class EventViewer(QMainWindow):
 
     def update_command_menu(self, new_menu: BaseCommandMenu):
         """Update the command menu widget"""
-        self.command_layout.removeWidget(self.command_menu_widget)
-        self.command_menu_widget.setParent(None)
+        old_widget = self.command_menu_widget
+        self.command_layout.removeWidget(old_widget)
+        old_widget.setParent(None)
+        old_widget.deleteLater()
         
         self.command_menu = new_menu
         self.command_menu_widget = self.command_menu.command_widget()
-        self.command_layout.insertWidget(2, self.command_menu_widget)
+        self.command_layout.insertWidget(3, self.command_menu_widget)
 
     def _compare_items(self, current_items: list[CommandItem], 
                     processed_items: list[CommandItem], 
@@ -1136,9 +1184,11 @@ class EventViewer(QMainWindow):
                 is_match = False
                 
             if current.address != processed.address:
+                exp_addr = f"0x{processed.address:02X}" if processed.address is not None else "None"
+                got_addr = f"0x{current.address:02X}" if current.address is not None else "None"
                 discrepancies.append(
                     f"Address mismatch at {' > '.join(current_path)}: "
-                    f"expected 0x{processed.address:02X}, got 0x{current.address:02X}"
+                    f"expected {exp_addr}, got {got_addr}"
                 )
                 is_match = False
                 return False
@@ -1153,18 +1203,6 @@ class EventViewer(QMainWindow):
                 is_match = False
         
         return is_match
-
-    def validate_tree_state(self) -> None:
-        """
-        Validate the current tree state against the script data.
-        Raises AssertionError with details if the trees don't match.
-        """
-        is_match, discrepancies = self.compare_tree_with_script()
-        if not is_match:
-            raise AssertionError(
-                "Tree view does not match script data:\n" + 
-                "\n".join(f"- {d}" for d in discrepancies)
-            )
 
     def compare_tree_with_script(self, location_id: Optional[int] = None) -> tuple[bool, list[str]]:
         """

@@ -22,6 +22,7 @@ class CheckButtonMenu(BaseCommandMenu):
         # Button/Action selection
         button_label = QLabel("Button/Action:")
         self.button_choice = QComboBox()
+        self.button_choice.currentIndexChanged.connect(self._validate_combination)
 
         # Current vs Since Last
         mode_label = QLabel("Check Mode:")

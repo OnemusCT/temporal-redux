@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -21,11 +22,10 @@ class CheckGoldMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            amount = int(self.amount.text(), 16)
-            return EventCommand.check_gold(amount, 0)
-        except ValueError:
-            print("ERROR")
+        amount = self.amount.get_value()
+        if amount is None:
+            raise CommandError("Invalid Gold Amount")
+        return EventCommand.check_gold(amount, 0)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) >= 1:

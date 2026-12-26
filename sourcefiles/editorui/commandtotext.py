@@ -70,17 +70,17 @@ def if_val(args) -> str:
     return "If({} {} {:02X})".format(address_offset(args[0]), operation_to_str(args[2]), args[1])
 
 def if_local_val(args) -> str:
-    # PC mode: op_v (args[2]) encodes a high-memory flag in bit 7 plus the cmp op.
-    # SNES operation indices are 0-7; any value > 7 means PC high-memory mode.
-    if args[2] > 7:
-        lhs_addr = args[0] + 0x100  # bit 7 of op_v -> high memory region
-        cmp = args[2] & 0x7F
-        return "if(global[0x{:03X}] {} {:02X}) jump {:02X}".format(
-            lhs_addr, operation_to_str(cmp), args[1], args[3])
+    # Bit 7 of op_v (args[2]) selects the upper flag range 0x7F0100..0x7F01FF
+    if args[2] & 0x80:
+        return "If({} {} {:02X})".format(
+            local_address_offset(args[0] + 0x100),
+            operation_to_str(args[2] & 0x7F),
+            args[1],
+        )
     return "If({} {} {:02X})".format(local_address_offset(args[0]), operation_to_str(args[2]), args[1])
 
 def if_address(args) -> str:
-    return "If({} {} {:02X})".format(address_offset(args[0]), operation_to_str(args[2]), args[1])
+    return "If({} {} {})".format(address_offset(args[0]), operation_to_str(args[2]), address_offset(args[1]))
 
 def if_local_address(args) -> str:
     return "If({} {} 0x{:02X})".format(local_address_offset(args[0]), operation_to_str(args[2]), address_offset(args[1]))
@@ -120,13 +120,13 @@ def assign_48(args) -> str:
 
 
 def assign_from_local(args) -> str:
-    return "Set {} = 0x{:02X}".format(address_offset(args[0]), args[0])
+    return "Set 0x{:06X} = {}".format(args[0], address_offset(args[1]))
 
 def assign_address(args) -> str:
     return "Set 0x{:02X} = {:02X}".format(args[0], args[1])
 
 def npc_movement_properties(args) -> str:
-    return "NPC Movement Properties(Through Walls: {}, Through PCs: {})".format(bool(args[0] and 1), bool(args[0] and 2))
+    return "NPC Movement Properties(Through Walls: {}, Through PCs: {})".format(bool(args[0] & 1), bool(args[0] & 2))
 
 def assign_val_to_mem(args) -> str:
     return "Set {} = {:02X}".format(address_offset(args[1]), args[0])
@@ -319,7 +319,7 @@ def move_to_coords(args) -> str:
     return "Move toward ({},{})".format(args[0], args[1])
 
 def if_item(args) -> str:
-    return "If(!has_item({}))".format(lu.items.get(args[0], f"Unknown(0x{args[0]:02X})")),
+    return "If(!has_item({}))".format(lu.items.get(args[0], f"Unknown(0x{args[0]:02X})"))
 
 def add_item(args) -> str:
     return "Add {}".format(lu.items.get(args[0], f"Unknown(0x{args[0]:02X})"))

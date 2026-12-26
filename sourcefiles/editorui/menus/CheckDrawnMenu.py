@@ -12,7 +12,7 @@ class CheckDrawnMenu(BaseCommandMenu):
         layout = QVBoxLayout()
         
         obj_label = QLabel("Object ID:")
-        self.obj_id = ValidatingLineEdit(min_value=0, max_value=0xFF)
+        self.obj_id = ValidatingLineEdit(min_value=0, max_value=0x7F)
         
         layout.addWidget(obj_label)
         layout.addWidget(self.obj_id)
@@ -30,4 +30,4 @@ class CheckDrawnMenu(BaseCommandMenu):
 
     def apply_arguments(self, command: int, args: list):
         if len(args) >= 1:
-            self.obj_id.set_value(args[0])
+            self.obj_id.set_value(args[0] // 2)

@@ -2,6 +2,7 @@ from __future__ import annotations
 from PyQt6.QtCore import QAbstractItemModel, QModelIndex, Qt, QMimeData
 from PyQt6.QtGui import QBrush, QColor, QFont
 from jetsoftime.eventcommand import EventCommand
+from jetsoftime.eventcommand import get_command
 from editorui.commanditem import CommandItem, process_script
 from editorui.activitylog import ActivityLog
 from gamebackend import GameBackend
@@ -23,8 +24,6 @@ class CommandModel(QAbstractItemModel):
         self._backend = backend
         self._location_id = location_id
         self._log: ActivityLog | None = None
-        self._suppress_log: bool = False
-        self._suppress_idle_refresh: bool = False
 
     def set_backend(self, backend: GameBackend) -> None:
         self._backend = backend
@@ -47,6 +46,43 @@ class CommandModel(QAbstractItemModel):
         new_items = process_script(self._backend.get_script(self._location_id))
         new_root = CommandItem(name="Root", children=new_items)
         self._sync_tree(QModelIndex(), self._root_item, new_root)
+
+    def _update_item_in_place(
+        self,
+        old_parent_index: QModelIndex,
+        row: int,
+        old_child: CommandItem,
+        new_child: CommandItem,
+    ) -> None:
+        data_changed = False
+        if old_child.address != new_child.address:
+            old_child.address = new_child.address
+            data_changed = True
+        if old_child.name != new_child.name:
+            old_child.name = new_child.name
+            data_changed = True
+        if old_child.command != new_child.command:
+            old_child.command = new_child.command
+            data_changed = True
+        if old_child.is_link != new_child.is_link:
+            old_child.is_link = new_child.is_link
+            data_changed = True
+        if old_child.link_target != new_child.link_target:
+            old_child.link_target = new_child.link_target
+            data_changed = True
+        if hasattr(new_child, 'func_id'):
+            old_child.func_id = new_child.func_id
+
+        child_idx = self.index(row, 0, old_parent_index)
+        if data_changed:
+            self.dataChanged.emit(
+                child_idx,
+                self.index(row, 1, old_parent_index),
+                [Qt.ItemDataRole.DisplayRole],
+            )
+
+        if old_child.children or new_child.children:
+            self._sync_tree(child_idx, old_child, new_child)
 
     def _sync_tree(self, old_parent_index: QModelIndex, old_parent_item: CommandItem, new_parent_item: CommandItem):
         old_list = old_parent_item.children
@@ -88,37 +124,30 @@ class CommandModel(QAbstractItemModel):
                     old_list.insert(i1 + (j - j1), new_item)
                 self.endInsertRows()
             elif tag == 'replace':
-                self.beginRemoveRows(old_parent_index, i1, i2 - 1)
-                del old_list[i1:i2]
-                self.endRemoveRows()
-                self.beginInsertRows(old_parent_index, i1, i1 + (j2 - j1) - 1)
-                for j in range(j1, j2):
-                    new_item = new_list[j]
-                    new_item.parent = old_parent_item
-                    old_list.insert(i1 + (j - j1), new_item)
-                self.endInsertRows()
+                # Update 1-to-1 command replacements in place so editing a
+                # command's opcode preserves tree expansion and selection.
+                if (
+                    (i2 - i1) == 1
+                    and (j2 - j1) == 1
+                    and old_list[i1].command is not None
+                    and new_list[j1].command is not None
+                ):
+                    self._update_item_in_place(old_parent_index, i1, old_list[i1], new_list[j1])
+                else:
+                    self.beginRemoveRows(old_parent_index, i1, i2 - 1)
+                    del old_list[i1:i2]
+                    self.endRemoveRows()
+                    self.beginInsertRows(old_parent_index, i1, i1 + (j2 - j1) - 1)
+                    for j in range(j1, j2):
+                        new_item = new_list[j]
+                        new_item.parent = old_parent_item
+                        old_list.insert(i1 + (j - j1), new_item)
+                    self.endInsertRows()
             elif tag == 'equal':
                 for k in range(i2 - i1):
-                    old_child = old_list[i1 + k]
-                    new_child = new_list[j1 + k]
-                    
-                    data_changed = False
-                    if old_child.address != new_child.address:
-                        old_child.address = new_child.address
-                        data_changed = True
-                    if old_child.name != new_child.name:
-                        old_child.name = new_child.name
-                        data_changed = True
-                    if old_child.command != new_child.command:
-                        old_child.command = new_child.command
-                        data_changed = True
-                        
-                    if data_changed:
-                        idx = self.index(i1 + k, 0, old_parent_index)
-                        self.dataChanged.emit(idx, self.index(i1 + k, 1, old_parent_index), [Qt.ItemDataRole.DisplayRole])
-                    
-                    if old_child.children or new_child.children:
-                        self._sync_tree(self.index(i1 + k, 0, old_parent_index), old_child, new_child)
+                    self._update_item_in_place(
+                        old_parent_index, i1 + k, old_list[i1 + k], new_list[j1 + k]
+                    )
 
     def _get_func_node(self, item: CommandItem) -> CommandItem | None:
         node = item
@@ -128,23 +157,164 @@ class CommandModel(QAbstractItemModel):
             node = node.parent
         return None
 
-    def _patch_ancestor_jumps(self, parent_item: CommandItem, size_change: int):
-        if not self._backend: return
+    @staticmethod
+    def _has_ancestor_in(item: CommandItem, item_set: set[CommandItem]) -> bool:
+        node = item.parent
+        while node is not None:
+            if node in item_set:
+                return True
+            node = node.parent
+        return False
+
+    @staticmethod
+    def _subtree_byte_size(item: CommandItem) -> int:
+        return sum(len(c.command) for c in _get_all_commands(item) if c.command)
+
+    def _should_shift_starts_at_pos(self, parent_item: CommandItem, insert_address: int) -> bool:
+        if not self._backend:
+            return False
+        func_node = self._get_func_node(parent_item)
+        if func_node is None or func_node.parent is None:
+            return False
+        try:
+            obj_id = self._root_item.children.index(func_node.parent)
+        except ValueError:
+            return False
         script = self._backend.get_script(self._location_id)
+        func_start = script.get_function_start(obj_id, func_node.func_id)
+        return insert_address > func_start
+
+    def _collect_boundary_conditional_ancestors(
+        self,
+        parent_item: CommandItem,
+        insert_address: int,
+        deleted_spans: list[tuple[int, int]] | None = None,
+    ) -> list[int]:
+        """Return live addresses of conditional ancestors whose jump target is
+        at or before insert_address (so insert_commands.__shift_jumps will not
+        automatically extend them)."""
+        if not self._backend:
+            return []
+        from jetsoftime.eventcommand import get_command
+        script = self._backend.get_script(self._location_id)
+        addrs: list[int] = []
         node = parent_item
         while node is not None and node != self._root_item:
-            if node.command and node.command.command in EventCommand.conditional_commands:
-                old_jump = sum(len(c.command) for c in _get_all_commands(node)[1:] if c.command)
-                expected_jump = max(0, old_jump + size_change) + 1
-                
-                node_addr = node.address
-                from jetsoftime.eventcommand import get_command
-                cmd = get_command(script.data, node_addr, script.platform)
-                arg_offset = len(cmd) - cmd.arg_lens[-1]
-                script.data[node_addr + arg_offset] = expected_jump
+            if (node.command is not None
+                    and node.command.command in EventCommand.conditional_commands
+                    and node.address is not None):
+                live_addr = node.address
+                if deleted_spans:
+                    for span_addr, span_size in deleted_spans:
+                        if span_addr < node.address:
+                            live_addr -= span_size
+                cmd = get_command(script.data, live_addr, script.platform)
+                if cmd.args and cmd.arg_lens:
+                    jump_target = live_addr + len(cmd) + cmd.args[-1] - 1
+                    if jump_target <= insert_address:
+                        addrs.append(live_addr)
             node = node.parent
+        return addrs
+
+    def _extend_boundary_jumps(self, ancestor_addrs: list[int], size_delta: int) -> None:
+        if not self._backend or not ancestor_addrs or size_delta == 0:
+            return
+        script = self._backend.get_script(self._location_id)
+        updates: list[tuple[int, int]] = []
+        for node_addr in ancestor_addrs:
+            cmd = get_command(script.data, node_addr, script.platform)
+            arg_offset = len(cmd) - cmd.arg_lens[-1]
+            byte_pos = node_addr + arg_offset
+            cur_val = script.data[byte_pos]
+            base = cur_val if cur_val >= 1 else 1
+            new_val = base + size_delta
+            if not (0 <= new_val <= 0xFF):
+                raise ValueError(
+                    f"Conditional jump at 0x{node_addr:04X} out of range (0..255): {new_val}"
+                )
+            updates.append((byte_pos, new_val))
+        for byte_pos, new_val in updates:
+            script.data[byte_pos] = new_val
+
+    def _insert_bytes_at(
+        self,
+        parent_item: CommandItem,
+        insert_address: int,
+        data: bytearray,
+        deleted_spans: list[tuple[int, int]] | None = None,
+    ) -> None:
+        if not self._backend or not data:
+            return
+        script = self._backend.get_script(self._location_id)
+        boundary_ancestors = self._collect_boundary_conditional_ancestors(
+            parent_item, insert_address, deleted_spans=deleted_spans
+        )
+        shift_at_pos = self._should_shift_starts_at_pos(parent_item, insert_address)
+        snapshot = bytes(script.data)
+        try:
+            script.insert_commands(data, insert_address, shift_at_pos=shift_at_pos)
+            self._extend_boundary_jumps(boundary_ancestors, len(data))
+        except ValueError:
+            script.data[:] = snapshot
+            raise
+
+    def _delete_root_items(self, indexes: list[QModelIndex]) -> bool:
+        col0 = [
+            idx for idx in indexes
+            if idx.isValid() and idx.column() == 0
+            and not idx.internalPointer().is_section_label
+            and idx.internalPointer().parent is not None
+        ]
+        if not col0:
+            return False
+
+        selected_items = {idx.internalPointer() for idx in col0}
+        root_indexes = [
+            idx for idx in col0
+            if not self._has_ancestor_in(idx.internalPointer(), selected_items)
+        ]
+        if not root_indexes:
+            return False
+
+        def sort_key(idx: QModelIndex) -> tuple[int, int]:
+            item = idx.internalPointer()
+            if item.command is None and item.parent == self._root_item:
+                return (1, idx.row())
+            addr = item.address if item.address is not None else -1
+            return (0, addr)
+
+        script = self._backend.get_script(self._location_id) if self._backend else None
+        for index in sorted(root_indexes, key=sort_key, reverse=True):
+            item = index.internalPointer()
+            if self._log is not None and item.command is not None:
+                self._log.log_command_delete(
+                    self._location_id, item.address, item.command, self._item_context(item)
+                )
+            if item.command is None and item.parent == self._root_item:
+                if script is not None:
+                    script.delete_object(index.row())
+            elif script is not None and item.command is not None:
+                del_size = self._subtree_byte_size(item)
+                script.delete_commands_range(item.address, item.address + del_size)
+
+        self._sync_all_from_backend()
+        return True
 
     def update_command(self, item: CommandItem, new_command: EventCommand):
+        preserved_jump: int | None = None
+        if (new_command.command in EventCommand.conditional_commands
+                and new_command.args):
+            new_command = new_command.copy()
+            if (item.command is not None
+                    and item.command.command in EventCommand.conditional_commands
+                    and item.command.args):
+                body_len = sum(len(c.command) for c in _get_all_commands(item)[1:] if c.command)
+                preserved_jump = body_len + 1
+                new_command.args[-1] = preserved_jump
+            elif new_command.args[-1] == 0:
+                preserved_jump = 1
+                new_command.args[-1] = 1
+
         if self._log is not None:
             self._log.log_command_update(
                 self._location_id, item.address,
@@ -153,62 +323,44 @@ class CommandModel(QAbstractItemModel):
             )
         if self._backend is not None:
             script = self._backend.get_script(self._location_id)
-            script.insert_commands(new_command.to_bytearray(), item.address)
-            script.delete_commands(item.address + len(new_command), 1)
-            
-        size_change = len(new_command) - (len(item.command) if item.command else 0)
-        if size_change != 0 and item.parent:
-            self._patch_ancestor_jumps(item.parent, size_change)
+            snapshot = bytes(script.data)
+            try:
+                # Insert with jump=1 when replacing a conditional so deleting
+                # the old command immediately after it does not shrink the new
+                # conditional's own jump offset, then restore preserved_jump.
+                insert_cmd = new_command
+                if preserved_jump is not None and preserved_jump > 1:
+                    insert_cmd = new_command.copy()
+                    insert_cmd.args[-1] = 1
+                script.insert_commands(insert_cmd.to_bytearray(), item.address)
+                script.delete_commands(item.address + len(insert_cmd), 1)
+                if preserved_jump is not None and preserved_jump > 1:
+                    if not (0 <= preserved_jump <= 0xFF):
+                        raise ValueError(
+                            f"Conditional jump at 0x{item.address:04X} out of range: {preserved_jump}"
+                        )
+                    arg_offset = len(new_command) - new_command.arg_lens[-1]
+                    script.data[item.address + arg_offset] = preserved_jump
+            except ValueError:
+                script.data[:] = snapshot
+                raise
             
         self._sync_all_from_backend()
 
     def insert_command(self, parent_index: QModelIndex, position: int, command: EventCommand, address: int) -> bool:
-        if self._backend is not None:
-            script = self._backend.get_script(self._location_id)
-            script.insert_commands(command.to_bytearray(), address)
-            
         parent_item = self._root_item if not parent_index.isValid() else parent_index.internalPointer()
-        if self._log is not None and not self._suppress_log:
+        self._insert_bytes_at(parent_item, address, command.to_bytearray())
+        if self._log is not None:
             _ctx_item = CommandItem("", command, address)
             _ctx_item.parent = parent_item
             self._log.log_command_insert(
                 self._location_id, address, command, self._item_context(_ctx_item)
             )
-            
-        self._patch_ancestor_jumps(parent_item, len(command))
-            
         self._sync_all_from_backend()
         return True
 
     def delete_command(self, index: QModelIndex) -> bool:
-        if not index.isValid(): return False
-        item = index.internalPointer()
-        if item.is_section_label: return False
-        parent_item = item.parent
-        if parent_item is None: return False
-
-        if self._log is not None and not self._suppress_log and item.command is not None:
-            self._log.log_command_delete(
-                self._location_id, item.address, item.command, self._item_context(item)
-            )
-
-        if item.command is None and parent_item == self._root_item:
-            obj_id = index.row()
-            if self._backend is not None:
-                script = self._backend.get_script(self._location_id)
-                script.delete_object(obj_id)
-            self._sync_all_from_backend()
-            return True
-
-        if self._backend is not None:
-            script = self._backend.get_script(self._location_id)
-            script.delete_commands(item.address)
-
-        size_change = -len(item.command) if item.command else 0
-        self._patch_ancestor_jumps(parent_item, size_change)
-
-        self._sync_all_from_backend()
-        return True
+        return self._delete_root_items([index])
 
     def _deep_copy_item(self, item: CommandItem) -> CommandItem:
         if item.command:
@@ -224,10 +376,17 @@ class CommandModel(QAbstractItemModel):
 
     def copy_items(self, indexes: list[QModelIndex]) -> list[tuple[CommandItem, int]]:
         if not indexes: return []
-        col0 = [idx for idx in indexes if idx.column() == 0]
+        col0 = [
+            idx for idx in indexes
+            if idx.column() == 0 and idx.internalPointer().command is not None
+        ]
         selected_items = {idx.internalPointer() for idx in col0}
-        root_indexes = [idx for idx in col0 if idx.internalPointer().parent not in selected_items]
+        root_indexes = [
+            idx for idx in col0
+            if not self._has_ancestor_in(idx.internalPointer(), selected_items)
+        ]
         if not root_indexes: return []
+        root_indexes.sort(key=lambda idx: idx.internalPointer().address if idx.internalPointer().address is not None else 0)
         addrs = [idx.internalPointer().address for idx in root_indexes if idx.internalPointer().address is not None]
         base_addr = min(addrs) if addrs else 0
         copied_items = []
@@ -240,23 +399,7 @@ class CommandModel(QAbstractItemModel):
 
     def cut_items(self, indexes: list[QModelIndex]) -> list[tuple[CommandItem, int]]:
         copied_items = self.copy_items(indexes)
-        col0_indexes = [idx for idx in indexes if idx.column() == 0]
-        
-        def sort_key(idx):
-            addr = idx.internalPointer().address
-            return addr if addr is not None else float('inf')
-            
-        sorted_indexes = sorted(col0_indexes, key=sort_key, reverse=True)
-        script = self._backend.get_script(self._location_id) if self._backend else None
-        
-        for index in sorted_indexes:
-            item = index.internalPointer()
-            if item.command is None and item.parent == self._root_item:
-                script.delete_object(index.row()) if script else None
-            elif script and item.command:
-                script.delete_commands(item.address)
-                
-        self._sync_all_from_backend()
+        self._delete_root_items(indexes)
         return copied_items
 
     def _extract_bytes(self, item: CommandItem) -> bytearray:
@@ -268,72 +411,38 @@ class CommandModel(QAbstractItemModel):
         return b
 
     def paste_items(self, items: list[tuple[CommandItem, int]], target_index: QModelIndex):
-        if not items: return
-        target_item = target_index.internalPointer() if target_index.isValid() else self._root_item
+        if not items or not target_index.isValid(): return
+        target_item = target_index.internalPointer()
+        if target_item.is_section_label or target_item.is_link:
+            return
 
         if target_item.command and target_item.command.command in EventCommand.conditional_commands:
             target_parent = target_item
             insert_address = target_item.address + len(target_item.command)
         elif target_item.command is None:
+            # Only allow pasting onto a real function node (not an Object/Root node)
+            if not hasattr(target_item, 'func_id'):
+                return
             target_parent = target_item
-            insert_address = target_item.children[0].address if target_item.children else target_item.address
+            first_cmd = next((c for c in target_item.children if c.address is not None), None)
+            if first_cmd is not None:
+                insert_address = first_cmd.address
+            elif self._backend is not None and target_item.parent is not None:
+                obj_id = self._root_item.children.index(target_item.parent)
+                insert_address = self._backend.get_script(self._location_id).get_function_start(
+                    obj_id, target_item.func_id
+                )
+            else:
+                return
         else:
             target_parent = target_item.parent if target_item.parent else self._root_item
-            # If the target is the last child of a non-conditional parent (e.g. the
-            # Return at the end of a function), inserting after it would overflow into
-            # the next function's address space.  Insert before it instead.
-            parent_is_noncond = target_parent.command is None
-            is_last_child = bool(target_parent.children) and target_parent.children[-1] == target_item
-            if parent_is_noncond and is_last_child:
-                insert_address = target_item.address
-            else:
-                insert_address = target_item.address + len(target_item.command)
-            
-        script = self._backend.get_script(self._location_id) if self._backend else None
-        if script:
-            current_address = insert_address
-            total_inserted = 0
-            for item, offset in items:
-                bytes_to_insert = self._extract_bytes(item)
-                script.insert_commands(bytes_to_insert, current_address)
-                current_address += len(bytes_to_insert)
-                total_inserted += len(bytes_to_insert)
-                
-            self._patch_ancestor_jumps(target_parent, total_inserted)
+            insert_address = target_item.address + len(target_item.command)
 
+        all_bytes = bytearray()
+        for item, _offset in items:
+            all_bytes.extend(self._extract_bytes(item))
+        self._insert_bytes_at(target_parent, insert_address, all_bytes)
         self._sync_all_from_backend()
-
-    def get_all_items_after(self, start_item: CommandItem) -> list[CommandItem]:
-        items = []
-        found_start = False
-        def traverse(item: CommandItem):
-            nonlocal found_start, items
-            if item == start_item:
-                found_start = True
-                return
-            if found_start:
-                items.append(item)
-            for child in item.children:
-                traverse(child)
-        def traverse_from_root():
-            nonlocal found_start, items
-            for root_child in self._root_item.children:
-                if found_start:
-                    items.append(root_child)
-                    for child in root_child.children:
-                        traverse(child)
-                else:
-                    if root_child == start_item:
-                        found_start = True
-                        continue
-                    traverse(root_child)
-        traverse_from_root()
-        return items
-
-    def _collect_all_children(self, item: CommandItem, items: list[CommandItem]):
-        for child in item.children:
-            items.append(child)
-            self._collect_all_children(child, items)
 
     def get_index_for_item(self, item: CommandItem) -> QModelIndex:
         if item == self._root_item or item is None:
@@ -389,9 +498,15 @@ class CommandModel(QAbstractItemModel):
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
         if not index.isValid(): return Qt.ItemFlag.NoItemFlags
-        if index.internalPointer().is_section_label: return Qt.ItemFlag.ItemIsEnabled
-        default_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled
-        return default_flags
+        item: CommandItem = index.internalPointer()
+        if item.is_section_label:
+            return Qt.ItemFlag.ItemIsEnabled
+        item_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if item.command is not None:
+            item_flags |= Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled
+        elif hasattr(item, 'func_id') and not item.is_link:
+            item_flags |= Qt.ItemFlag.ItemIsDropEnabled
+        return item_flags
 
     def index(self, row: int, column: int, parent: QModelIndex) -> QModelIndex:
         if not self.hasIndex(row, column, parent): return QModelIndex()
@@ -433,10 +548,17 @@ class CommandModel(QAbstractItemModel):
 
     def canDropMimeData(self, data: QMimeData, action: Qt.DropAction, row: int, column: int, parent: QModelIndex) -> bool:
         if not data.hasFormat('application/x-commanditem'): return False
-        if not hasattr(self, '_drag_items'): return False
-        target_item = parent.internalPointer() if parent.isValid() else self._root_item
+        if not hasattr(self, '_drag_items') or not self._drag_items: return False
+        if not parent.isValid(): return False
+        target_item = parent.internalPointer()
         if getattr(target_item, 'is_section_label', False): return False
+        if getattr(target_item, 'is_link', False): return False
+        # Only commands and real function nodes may receive drops
+        if target_item.command is None and not hasattr(target_item, 'func_id'):
+            return False
         for (item, _) in self._drag_items:
+            if item.command is None or item.address is None:
+                return False
             current = target_item
             while current is not None:
                 if current == item: return False
@@ -447,44 +569,59 @@ class CommandModel(QAbstractItemModel):
         if not self.canDropMimeData(data, action, row, column, parent): return False
         if action == Qt.DropAction.IgnoreAction: return True
 
-        target_item = parent.internalPointer() if parent.isValid() else self._root_item
+        target_item = parent.internalPointer()
         drag_item_set = {item for item, _ in self._drag_items}
-        root_drag = [(item, idx) for item, idx in self._drag_items if item.parent and item.parent not in drag_item_set]
+        root_drag = [
+            (item, idx) for item, idx in self._drag_items
+            if item.parent and not self._has_ancestor_in(item, drag_item_set)
+        ]
+        root_drag.sort(key=lambda x: x[0].address if x[0].address is not None else 0)
 
         script = self._backend.get_script(self._location_id) if self._backend else None
         if not script: return False
 
         deep_copies = [self._deep_copy_item(item) for item, _ in root_drag]
-        
-        for item, _ in sorted(root_drag, key=lambda x: x[0].address or 0, reverse=True):
-            deleted_size = sum(len(c.command) for c in _get_all_commands(item) if c.command)
-            script.delete_commands_range(item.address, item.address + deleted_size)
-            self._patch_ancestor_jumps(item.parent, -deleted_size)
-            
-        target_addr = target_item.address if target_item.address is not None else 0
-        for item, _ in root_drag:
-            item_size = sum(len(c.command) for c in _get_all_commands(item) if c.command)
-            if item.address and item.address < target_addr: target_addr -= item_size
-            
-        target_parent = target_item.parent
-        if target_item.command and target_item.command.command in EventCommand.conditional_commands:
-            target_parent = target_item
-            insert_address = target_addr + len(target_item.command)
-        elif target_item.command is None:
-            target_parent = target_item
-            insert_address = target_item.children[0].address if target_item.children else target_addr
-        else:
-            insert_address = target_addr + len(target_item.command) if target_item.command else target_addr
+        deleted_spans = [
+            (item.address, self._subtree_byte_size(item))
+            for item, _ in root_drag
+        ]
+        snapshot = bytes(script.data)
 
-        current_address = insert_address
-        total_inserted = 0
-        for deep_copy in deep_copies:
-            bytes_to_insert = self._extract_bytes(deep_copy)
-            script.insert_commands(bytes_to_insert, current_address)
-            current_address += len(bytes_to_insert)
-            total_inserted += len(bytes_to_insert)
-            
-        self._patch_ancestor_jumps(target_parent, total_inserted)
+        try:
+            for item, _ in sorted(root_drag, key=lambda x: x[0].address or 0, reverse=True):
+                deleted_size = self._subtree_byte_size(item)
+                script.delete_commands_range(item.address, item.address + deleted_size)
+
+            if target_item.command is None:
+                target_parent = target_item
+                obj_id = self._root_item.children.index(target_item.parent)
+                insert_address = script.get_function_start(obj_id, target_item.func_id)
+            else:
+                target_addr = target_item.address
+                for span_addr, span_size in deleted_spans:
+                    if span_addr < target_item.address:
+                        target_addr -= span_size
+                if target_item.command.command in EventCommand.conditional_commands:
+                    target_parent = target_item
+                    insert_address = target_addr + len(target_item.command)
+                else:
+                    target_parent = target_item.parent
+                    insert_address = target_addr + len(target_item.command)
+
+            all_bytes = bytearray()
+            for deep_copy in deep_copies:
+                all_bytes.extend(self._extract_bytes(deep_copy))
+
+            if all_bytes:
+                boundary_ancestors = self._collect_boundary_conditional_ancestors(
+                    target_parent, insert_address, deleted_spans=deleted_spans
+                )
+                shift_at_pos = self._should_shift_starts_at_pos(target_parent, insert_address)
+                script.insert_commands(all_bytes, insert_address, shift_at_pos=shift_at_pos)
+                self._extend_boundary_jumps(boundary_ancestors, len(all_bytes))
+        except ValueError:
+            script.data[:] = snapshot
+            raise
 
         self._sync_all_from_backend()
         return True
@@ -514,20 +651,3 @@ class CommandModel(QAbstractItemModel):
         script = self._backend.get_script(self._location_id)
         script.set_function_link(obj_id, func_id, target_obj_id, target_func_id)
         self._sync_all_from_backend()
-
-def print_command_tree(model: CommandModel):
-    def _format_command(item: CommandItem) -> str:
-        if not item.command: return f"{item.name}"
-        args_str = ", ".join([f"0x{arg:X}" if isinstance(arg, int) else str(arg) for arg in item.command.args])
-        return f"0x{item.command.command:02X} {item.name} @ 0x{item.address:02X} [{args_str}]"
-    def _print_recursive(index: QModelIndex, depth: int, output_lines: list):
-        if not index.isValid():
-            for row in range(model.rowCount(QModelIndex())): _print_recursive(model.index(row, 0, QModelIndex()), depth, output_lines)
-            return
-        item = index.internalPointer()
-        output_lines.append("  " * depth + _format_command(item))
-        for row in range(model.rowCount(index)): _print_recursive(model.index(row, 0, index), depth + 1, output_lines)
-    output_lines = []
-    _print_recursive(QModelIndex(), 0, output_lines)
-    for line in output_lines: print(line)
-    print("\n")

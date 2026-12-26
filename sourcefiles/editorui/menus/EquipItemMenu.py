@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -26,12 +27,11 @@ class EquipItemMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
-        try:
-            pc_id = int(self.pc_id.text(), 16)
-            item_id = int(self.item_id.text(), 16)
-            return EventCommand.equip_item(pc_id, item_id)
-        except ValueError:
-            print("ERROR")
+        pc_id = self.pc_id.get_value()
+        item_id = self.item_id.get_value()
+        if pc_id is None or item_id is None:
+            raise CommandError("Invalid PC ID or Item ID")
+        return EventCommand.equip_item(pc_id, item_id)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) >= 2:

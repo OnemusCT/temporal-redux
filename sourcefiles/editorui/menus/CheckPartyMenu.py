@@ -45,4 +45,6 @@ class CheckPartyMenu(BaseCommandMenu):
                 self.check_type.setCurrentIndex(0)  # Active
             else:
                 self.check_type.setCurrentIndex(1)  # Recruited
-            self.pc_id.setCurrentIndex(args[0])
+            idx = self.pc_id.findData(args[0])
+            if idx != -1:
+                self.pc_id.setCurrentIndex(idx)

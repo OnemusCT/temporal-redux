@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -22,6 +23,8 @@ class CheckResultMenu(BaseCommandMenu):
 
     def get_command(self) -> EventCommand:
         result_val = self.result_value.get_value()
+        if result_val is None:
+            raise CommandError("Invalid Result Value")
         return EventCommand.if_result_equals(result_val, 0)
 
     def apply_arguments(self, command: int, args: list):

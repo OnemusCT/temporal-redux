@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -53,30 +54,29 @@ class TextboxMenu(BaseCommandMenu):
         self.last_line.setVisible(needs_lines)
 
     def get_command(self) -> EventCommand:
-        try:
-            string_id = int(self.string_id.text(), 16)
-            box_type = self.box_type.currentIndex()
+        string_id = self.string_id.get_value()
+        if string_id is None:
+            raise CommandError("Invalid String ID")
+        box_type = self.box_type.currentIndex()
 
-            if box_type == 0:  # Auto
-                return EventCommand.textbox_auto(string_id,
+        if box_type == 0:  # Auto
+            return EventCommand.textbox_auto(string_id,
+                                          self.first_line.currentIndex(),
+                                          self.last_line.currentIndex())
+        elif box_type == 1:  # Top
+            return EventCommand.textbox_top(string_id)
+        elif box_type == 2:  # Bottom
+            return EventCommand.textbox_bottom(string_id)
+        elif box_type == 3:  # Auto Top
+            return EventCommand.textbox_auto_top(string_id,
                                               self.first_line.currentIndex(),
                                               self.last_line.currentIndex())
-            elif box_type == 1:  # Top
-                return EventCommand.textbox_top(string_id)
-            elif box_type == 2:  # Bottom
-                return EventCommand.textbox_bottom(string_id)
-            elif box_type == 3:  # Auto Top
-                return EventCommand.textbox_auto_top(string_id,
-                                                  self.first_line.currentIndex(),
-                                                  self.last_line.currentIndex())
-            elif box_type == 4:  # Auto Bottom
-                return EventCommand.textbox_auto_bottom(string_id,
-                                                    self.first_line.currentIndex(),
-                                                    self.last_line.currentIndex())
-            else:  # Personal
-                return EventCommand.personal_textbox(string_id)
-        except ValueError:
-            print("ERROR")
+        elif box_type == 4:  # Auto Bottom
+            return EventCommand.textbox_auto_bottom(string_id,
+                                                self.first_line.currentIndex(),
+                                                self.last_line.currentIndex())
+        else:  # Personal
+            return EventCommand.personal_textbox(string_id)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) > 0:
@@ -110,6 +110,8 @@ class TextboxMenu(BaseCommandMenu):
 
     def get_modified_string(self) -> str | None:
         current = self._string_content.toPlainText()
+        if self._original_string is None:
+            return current if current else None
         if current != self._original_string:
             return current
         return None

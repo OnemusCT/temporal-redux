@@ -515,6 +515,9 @@ class Event:
         return get_value_from_bytes(self.data[ptr:ptr+2])
 
     def get_function_end(self, obj_id: int, func_id: int) -> int:
+        if self._function_is_real(obj_id, func_id):
+            return self._get_next_true_start(obj_id, func_id)
+
         start = self.get_function_start(obj_id, func_id)
 
         # print(f"{start:04X}")
@@ -937,8 +940,10 @@ class Event:
         # Find the first real function before this one.
         # The true start is the end (next true start) from that point.
         true_start = None
+        prev_real_start = None
         for ind in range(func_id-1, -1, -1):
             if self._function_is_real(obj_id, ind):
+                prev_real_start = self.get_function_start(obj_id, ind)
                 true_start = self._get_next_true_start(obj_id, ind)
                 break
 
@@ -950,15 +955,14 @@ class Event:
 
         true_end = self._get_next_true_start(obj_id, func_id)
 
-        if len(ev_func) == 0:
-            # This is annoying because we're making a function empty
-            # TODO: check on this case
-            pass
-
-        # self.insert_commands(ev_func.get_bytearray(), true_start)
-        # self.delete_commands_range(true_start+len(ev_func),
-        #                            true_end+len(ev_func))
-        # print(ev_func, len(ev_func))
+        # When clearing a function to empty, point it (and any trailing empty
+        # slots that aliased it) back to the preceding real function's start so
+        # _function_is_empty() is True instead of stealing the next function.
+        new_slot_start = (
+            prev_real_start
+            if len(ev_func) == 0 and prev_real_start is not None
+            else true_start
+        )
 
         shift = len(ev_func) - (true_end-true_start)
 
@@ -972,7 +976,7 @@ class Event:
         for ind in range(func_id+1, empty_end):
             if self._function_is_empty(obj_id, ind) and \
                not self._function_is_linked(obj_id, ind):
-                self._set_function_start(obj_id, ind, true_start)
+                self._set_function_start(obj_id, ind, new_slot_start)
 
         for ind in range(empty_end, 0x10):
             start = self.get_function_start(obj_id, ind)
@@ -980,7 +984,7 @@ class Event:
                 self._set_function_start(obj_id, ind,
                                          start+shift)
 
-        self._set_function_start(obj_id, func_id, true_start)
+        self._set_function_start(obj_id, func_id, new_slot_start)
         for obj_ind in range(self.num_objects):
             if obj_ind == obj_id:
                 continue
@@ -1093,27 +1097,22 @@ class Event:
         # print(f"delete obj {obj_id:02X}")
         # We're going to assume that the init functions (function 0) always
         # have real start locations.  It would be crazy if this were not so.
-        start = self.get_function_start(obj_id, 0)
-
-        # doing this instead of start of obj_id+1 to avoid out of bounds
-        end = self.get_function_end(obj_id, 0xF)
+        start = self.get_object_start(obj_id)
+        end = self.get_object_end(obj_id)
 
         obj_len = end-start
 
-        # We're also going to assume that there are no jumps that jump
-        # between objects, so it's safe to delete the data, shift the
-        # pointers and move on with our lives.
-
-        # Shift Pointers.  Don't forget the extra 32 when the ptrs go.
-
-        for ptr in range(0, 32*(obj_id), 2):
+        # Shift all surviving pointers based on whether their target lies at
+        # or after the deleted object's bytecode (handles cross-object links).
+        for ptr in range(0, 32*self.num_objects, 2):
+            if 32*obj_id <= ptr < 32*(obj_id+1):
+                continue
             ptr_loc = get_value_from_bytes(self.data[ptr:ptr+2])
-            self.data[ptr:ptr+2] = to_little_endian(ptr_loc-32, 2)
-
-        for ptr in range(32*(obj_id+1), 32*self.num_objects, 2):
-            ptr_loc = get_value_from_bytes(self.data[ptr:ptr+2])
-
-            self.data[ptr:ptr+2] = to_little_endian(ptr_loc-obj_len-32, 2)
+            if ptr_loc >= end:
+                new_loc = ptr_loc - obj_len - 32
+            else:
+                new_loc = ptr_loc - 32
+            self.data[ptr:ptr+2] = to_little_endian(new_loc, 2)
 
         # delete object data and pointers
         del self.data[start:end]
@@ -1122,8 +1121,9 @@ class Event:
         # update object count
         self.num_objects -= 1
 
-        self.remove_object_calls(obj_id)
-        self.__shift_calls_back(obj_id)
+        if self.num_objects > 0:
+            self.remove_object_calls(obj_id)
+            self.__shift_calls_back(obj_id)
 
     def set_string_index(self, rom_ptr: int):
 
@@ -1264,6 +1264,7 @@ class Event:
         pos: Optional[int] = self.get_object_start(0)
 
         jmp_cmds = EC.fwd_jump_commands + EC.back_jump_commands
+        updates: list[tuple[int, int]] = []
 
         while True:
             # Find the next jump command
@@ -1272,38 +1273,57 @@ class Event:
             if pos is None:
                 break
 
-            jump_mult = 2*(cmd.command in EC.fwd_jump_commands)-1
-            jump_target = pos + len(cmd) + cmd.args[-1]*jump_mult - 1
+            # On SNES, PC-only opcodes like 0x6E have no arguments.
+            if not cmd.args or not cmd.arg_lens:
+                pos += len(cmd)
+                continue
 
-            # For backwards jumps, we need to count the bytes of the command
-            # within the bounds of the jump block.
-            cmd_bound = pos
-            if jump_mult == -1:
-                cmd_bound += len(cmd)
-
-            # This has been wrong a few times.  Let's be clear.
-            # We only shift if [before_pos, after_pos) is contained in
-            # (start, end).  We don't shift when before_pos == start
-            # because this means either the insertion will happen prior
-            # to the jump (before_pos == after_pos) or the deletion would
-            # include the jump command.
-            start = min(cmd_bound, jump_target)
-            end = max(cmd_bound, jump_target)
+            is_fwd = cmd.command in EC.fwd_jump_commands
+            jump_mult = 1 if is_fwd else -1
+            jump_target = pos + len(cmd) + cmd.args[-1] * jump_mult - 1
+            delta = 0
 
             if before_pos == after_pos:
-                can_shift_aft = (end > after_pos)
+                # Insertion at before_pos
+                if is_fwd:
+                    if pos < before_pos < jump_target:
+                        delta = shift
+                else:
+                    if jump_target < before_pos <= pos:
+                        delta = shift
             else:
-                can_shift_aft = (end >= after_pos)
+                # Deletion of [before_pos, after_pos)
+                if not (before_pos <= pos < after_pos):
+                    if is_fwd:
+                        body_start = pos + len(cmd)
+                        if jump_target > body_start:
+                            overlap = max(
+                                0,
+                                min(after_pos, jump_target) - max(before_pos, body_start),
+                            )
+                            delta = -overlap
+                    else:
+                        if jump_target < pos:
+                            overlap = max(
+                                0,
+                                min(after_pos, pos) - max(before_pos, jump_target),
+                            )
+                            delta = -overlap
 
-            if can_shift_aft and start < before_pos:
+            if delta != 0:
                 arg_offset = len(cmd) - cmd.arg_lens[-1]
-                self.data[pos+arg_offset] += shift
-            else:
-                pass
-                # print('not shifting')
-                # input()
+                byte_pos = pos + arg_offset
+                new_val = self.data[byte_pos] + delta
+                if not (0 <= new_val <= 0xFF):
+                    raise ValueError(
+                        f"Jump offset at 0x{pos:04X} out of range (0..255): {new_val}"
+                    )
+                updates.append((byte_pos, new_val))
 
             pos += len(cmd)
+
+        for byte_pos, new_val in updates:
+            self.data[byte_pos] = new_val
 
     # Helper method for dealing with insertions and deletions.
     # All function starts strictly exceeding start_thresh will be shifted
@@ -1472,7 +1492,8 @@ class Event:
 
     # This is for short additions.  In particular no string additions are
     # allowed here.
-    def insert_commands(self, new_commands: bytearray, ins_position: int):
+    def insert_commands(self, new_commands: bytearray, ins_position: int,
+                        shift_at_pos: bool = False):
         # First, look for jump commands prior to the position that jump after
         # the position
 
@@ -1482,7 +1503,8 @@ class Event:
 
         # Finally simplifying this using the __shift methods
         self.__shift_jumps(ins_position, ins_position, len(new_commands))
-        self.__shift_starts(ins_position, len(new_commands))
+        start_thresh = ins_position - 1 if shift_at_pos else ins_position
+        self.__shift_starts(start_thresh, len(new_commands))
 
         self.data[ins_position:ins_position] = new_commands
 
@@ -1502,15 +1524,21 @@ class Event:
 
 def script_digest(script: Event) -> bytes:
     '''
-    A short fingerprint of a script's current bytes, for detecting unsaved
-    edits (see ScriptManager.is_modified / PcBackend.is_script_modified).
+    A short fingerprint of a script's current bytes and strings, for detecting
+    unsaved edits (see ScriptManager.is_modified / PcBackend.is_script_modified).
 
     A digest rather than the bytes themselves: the only question ever asked
     of it is "same or not", and a backend that has visited every location
     would otherwise hold a second full copy of every script for the life of
     the process.
     '''
-    return hashlib.blake2b(script.get_bytearray(), digest_size=16).digest()
+    hasher = hashlib.blake2b(script.get_bytearray(), digest_size=16)
+    hasher.update(len(script.strings).to_bytes(4, 'little'))
+    for s in script.strings:
+        b = bytes(s)
+        hasher.update(len(b).to_bytes(4, 'little'))
+        hasher.update(b)
+    return hasher.digest()
 
 
 # Find the length of a location's event script

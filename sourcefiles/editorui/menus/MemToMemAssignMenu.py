@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -6,6 +7,7 @@ from jetsoftime.eventcommand import EventCommand
 from PyQt6.QtWidgets import QComboBox, QLabel, QVBoxLayout, QWidget
 
 _byte_commands = [
+    0x48,  # loads one byte from address
     0x4F,  # assignment with value
     0x51,  # mem-to-mem assignment
     0x53,  # assignment from address
@@ -18,6 +20,7 @@ _byte_commands = [
 ]
 
 _word_commands = [
+    0x49,  # loads two bytes from address
     0x50,  # two byte version of 4F
     0x52,  # two byte version of 51
     0x54,  # two byte version of 53
@@ -57,13 +60,15 @@ class MemToMemAssignMenu(BaseCommandMenu):
         return result
 
     def get_command(self) -> EventCommand:
+        source_addr = self.source_addr.get_value()
+        dest_addr = self.dest_addr.get_value()
+        if source_addr is None or dest_addr is None:
+            raise CommandError("Invalid source or destination address")
+        num_bytes = self.num_bytes.currentData()
         try:
-            source_addr = int(self.source_addr.text(), 16)
-            dest_addr = int(self.dest_addr.text(), 16)
-            num_bytes = self.num_bytes.currentData()
             return EventCommand.assign_mem_to_mem(source_addr, dest_addr, num_bytes)
-        except ValueError:
-            print("ERROR")
+        except ValueError as e:
+            raise CommandError(str(e))
 
     def apply_arguments(self, command, args):
         if command == 0x48 or command == 0x49:
