@@ -47,14 +47,16 @@ class VectorMoveMenu(BaseCommandMenu):
         magnitude = self.mag_input.get_value()
         keep_facing = self.keep_facing.isChecked()
 
-        return EventCommand.vector_move(angle, magnitude, keep_facing)
+        hex_angle = round(angle * 256 / 360) & 0xFF
+        cmd_id = 0x9C if keep_facing else 0x92
+        return EventCommand.generic_two_arg(cmd_id, hex_angle, magnitude)
 
     def apply_arguments(self, command: int, args: list):
         if len(args) < 2:
             return
 
-        # Convert command byte angle (0-255) to degrees (0-359)
-        angle_deg = int(args[0] * 360 / 256)
+        # Convert command byte angle (0-255) to degrees (0-359) with exact inverse
+        angle_deg = round(args[0] * 360 / 256) % 360
         self.angle_input.set_value(angle_deg)
         self.mag_input.set_value(args[1])
 

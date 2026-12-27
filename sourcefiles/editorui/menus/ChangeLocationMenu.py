@@ -70,6 +70,7 @@ class ChangeLocationMenu(BaseCommandMenu):
         layout.addWidget(self.wait_vblank)
         layout.addWidget(self.variant_widget)
 
+        self._high_bits = 0
         result.setLayout(layout)
         return result
 
@@ -85,6 +86,7 @@ class ChangeLocationMenu(BaseCommandMenu):
         unknown = self.unknown.get_value() or 0
 
         wait_vblank = self.wait_vblank.isChecked()
+        variant_override = None if wait_vblank else self.variant.currentData()
 
         return EventCommand.change_location(
             location=location,
@@ -93,7 +95,9 @@ class ChangeLocationMenu(BaseCommandMenu):
             facing=facing,
             unk=unknown,
             wait_vblank=wait_vblank,
+            variant_override=variant_override,
             platform=self.platform,
+            high_bits=self._high_bits,
         )
 
     def apply_arguments(self, command: int, args: list):
@@ -105,18 +109,22 @@ class ChangeLocationMenu(BaseCommandMenu):
                 x_coord = args[2]
                 y_coord = args[3]
                 unknown = 0
+                self._high_bits = 0
             else:
-                # SNES: facing and unknown are packed into the scene_id u16
+                # SNES: facing, unknown, and high bits are packed into the scene_id u16
+                self._high_bits = (args[0] >> 0xD) & 0x07
                 facing = (args[0] >> 0xB) & 0x03
                 unknown = (args[0] >> 0x9) & 0x03
                 location = args[0] & 0x1FF
                 x_coord = args[1]
                 y_coord = args[2]
 
-            # Find and set location in dropdown
+            # Find and set location in dropdown; add dynamically if absent from lookups
             index = self.location.findData(location)
-            if index >= 0:
-                self.location.setCurrentIndex(index)
+            if index < 0:
+                self.location.addItem(f"{location:03X}: Location 0x{location:03X}", location)
+                index = self.location.count() - 1
+            self.location.setCurrentIndex(index)
 
             # Set coordinates
             self.x_coord.set_value(x_coord)

@@ -14,7 +14,7 @@ class PauseMenu(BaseCommandMenu):
         pause_label = QLabel("Duration (seconds):")
         self.duration = ValidatingLineEdit()
         # Allow decimal values by setting custom validator
-        self.duration.setValidator(QDoubleValidator(0, 10, 4))  # Up to 10 seconds, 4 decimal places
+        self.duration.setValidator(QDoubleValidator(0, 15.9375, 4))  # Up to 0xFF/16 seconds
         
         layout.addWidget(pause_label)
         layout.addWidget(self.duration)

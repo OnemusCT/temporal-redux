@@ -37,10 +37,10 @@ class MemToMemAssignMenu(BaseCommandMenu):
         result = QWidget()
         layout = QVBoxLayout()
         from_label = QLabel("From Address")
-        self.source_addr = ValidatingLineEdit(min_value=0x7F0000, max_value=0x7FFFFF)
+        self.source_addr = ValidatingLineEdit(min_value=0x000000, max_value=0xFFFFFF)
 
         to_label = QLabel("To Address")
-        self.dest_addr = ValidatingLineEdit(min_value=0x7F0000, max_value=0x7FFFFF)
+        self.dest_addr = ValidatingLineEdit(min_value=0x000000, max_value=0xFFFFFF)
 
         num_bytes_label = QLabel("Size")
         self.num_bytes = QComboBox()
@@ -72,13 +72,9 @@ class MemToMemAssignMenu(BaseCommandMenu):
 
     def apply_arguments(self, command, args):
         if command == 0x48 or command == 0x49:
-            # 48: aaaaaa - address to load from, oo - offset to store to (*2, +7F0200)
-            # 49: aaaaaa - address to load from, oo - offset to store to (/2 +7F0200)
+            # 48/49: aaaaaa - address to load from, oo - offset to store to (*2, +7F0200)
             source_addr = args[0]
-            if command == 0x48:
-                dest_addr = 0x7F0200 + (args[1] * 2)
-            else:  # 0x49
-                dest_addr = 0x7F0200 + (args[1] // 2)
+            dest_addr = 0x7F0200 + (args[1] * 2)
         elif command == 0x4C or command == 0x4D:
             # 4C: aaaaaa - address to store to, oo - offset to load from (*2, +7F0200)
             # 4D: aaaaaa - address to store to, oo - offset to load from (*2, +7F0200)
