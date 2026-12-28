@@ -10,9 +10,10 @@ from PyQt6.QtWidgets import QComboBox, QFormLayout, QLabel, QWidget
 # param1_label=None means no param1; param2_label=None means no param2
 _COMMANDS = [
     ("Play song",               0xEA, None,  "Song",     None),
-    ("Interrupt and play song", 0xEC, 0x14,  "Song",     None),
+    ("Interrupt and play song", 0xEC, 0x14,  "Song",     "Param 2"),
     ("Play sound (E8)",         0xE8, None,  "Sound",    None),
-    ("Play sound (EC/19)",      0xEC, 0x19,  "Sound",    None),
+    ("Play sound (EC/18)",      0xEC, 0x18,  "Sound",    "Panning"),
+    ("Play sound (EC/19)",      0xEC, 0x19,  "Sound",    "Panning"),
     ("Sound volume (82)",       0xEC, 0x82,  "Duration", "Volume"),
     ("Unknown (83)",            0xEC, 0x83,  "Param 1",  "Param 2"),
     ("Song speed (85)",         0xEC, 0x85,  "Duration", "Speed"),
@@ -21,6 +22,7 @@ _COMMANDS = [
     ("Song to silence",         0xEC, 0xF0,  None,       None),
     ("Sound to silence",        0xEC, 0xF2,  None,       None),
     ("Song volume (EB)",        0xEB, None,  "Duration", "Volume"),
+    ("Play song (EC/11)",       0xEC, 0x11,  "Song",     "Param 2"),
 ]
 
 # Map (opcode, sub) -> command index
@@ -47,6 +49,9 @@ class SoundMenu(BaseCommandMenu):
         self.param2 = ValidatingLineEdit(min_value=0, max_value=0xFF)
         layout.addRow(self._p2_label, self.param2)
 
+        self._ec_trailing_p1 = 0
+        self._ec_trailing_p2 = 0
+
         result.setLayout(layout)
         self._on_cmd_changed(0)
         return result
@@ -67,54 +72,50 @@ class SoundMenu(BaseCommandMenu):
     def get_command(self) -> EventCommand:
         idx = self.cmd_combo.currentIndex()
         _, opcode, sub, p1_lbl, p2_lbl = _COMMANDS[idx]
-        p1 = self.param1.get_value()
-        p2 = self.param2.get_value()
+        p1 = self.param1.get_value() if p1_lbl is not None else self._ec_trailing_p1
+        p2 = self.param2.get_value() if p2_lbl is not None else self._ec_trailing_p2
+        if p1 is None:
+            p1 = 0
+        if p2 is None:
+            p2 = 0
 
-        if idx == 0:    # Play song — 0xEA, 1 arg
-            return EventCommand.generic_one_arg(0xEA, p1)
-        elif idx == 1:  # Interrupt and play song — 0xEC 0x14 song
-            return EventCommand.generic_command(0xEC, 0x14, p1)
-        elif idx == 2:  # Play sound — 0xE8
-            return EventCommand.generic_one_arg(0xE8, p1)
-        elif idx == 3:  # Play sound EC/19
-            return EventCommand.generic_command(0xEC, 0x19, p1)
-        elif idx in (4, 5, 6, 7):
-            return EventCommand.generic_command(opcode, sub, p1, p2)
-        elif idx == 8:  # Change song state — 0xEC 0x88, no extra params
-            return EventCommand.generic_command(0xEC, 0x88)
-        elif idx == 9:  # Song to silence
-            return EventCommand.generic_command(0xEC, 0xF0)
-        elif idx == 10: # Sound to silence
-            return EventCommand.generic_command(0xEC, 0xF2)
-        else:           # idx == 11: Song volume EB
+        if opcode in (0xEA, 0xE8):
+            return EventCommand.generic_one_arg(opcode, p1)
+        elif opcode == 0xEB:
             return EventCommand.generic_two_arg(0xEB, p1, p2)
+        else:
+            # 0xEC is always 4 bytes: [0xEC, sub, p1, p2]
+            return EventCommand.generic_command(0xEC, sub, p1, p2)
 
     def apply_arguments(self, command: int, args: list):
+        self._ec_trailing_p1 = 0
+        self._ec_trailing_p2 = 0
         if command == 0xEA:
-            self._set_index(0)
+            self._set_index(_CMD_INDEX[(0xEA, None)])
             if args:
                 self.param1.set_value(args[0])
         elif command == 0xE8:
-            self._set_index(2)
+            self._set_index(_CMD_INDEX[(0xE8, None)])
             if args:
                 self.param1.set_value(args[0])
         elif command == 0xEB:
-            self._set_index(11)
+            self._set_index(_CMD_INDEX[(0xEB, None)])
             if len(args) >= 1:
                 self.param1.set_value(args[0])
             if len(args) >= 2:
                 self.param2.set_value(args[1])
         elif command == 0xEC:
-            sub = args[0] if args else None
-            _sub_map = {0x14: 1, 0x19: 3, 0x82: 4, 0x83: 5, 0x85: 6,
-                        0x86: 7, 0x88: 8, 0xF0: 9, 0xF2: 10}
-            idx = _sub_map.get(sub, 8)
+            sub = args[0] if args else 0x88
+            idx = _CMD_INDEX.get((0xEC, sub), _CMD_INDEX[(0xEC, 0x88)])
             self._set_index(idx)
-            if idx in (1, 3) and len(args) >= 2:
-                self.param1.set_value(args[1])
-            elif idx in (4, 5, 6, 7) and len(args) >= 2:
-                self.param1.set_value(args[1])
-                if len(args) >= 3:
+            _, _, _, p1_lbl, p2_lbl = _COMMANDS[idx]
+            if len(args) >= 2:
+                self._ec_trailing_p1 = args[1]
+                if p1_lbl is not None:
+                    self.param1.set_value(args[1])
+            if len(args) >= 3:
+                self._ec_trailing_p2 = args[2]
+                if p2_lbl is not None:
                     self.param2.set_value(args[2])
 
     def _set_index(self, idx: int):

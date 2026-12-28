@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -15,7 +16,7 @@ class ValToMemAssignMenu(BaseCommandMenu):
         self.value = ValidatingLineEdit(min_value=0, max_value=0xFFFF)
 
         addr_label = QLabel("Destination Address")
-        self.dest_addr = ValidatingLineEdit(min_value=0x7E0000, max_value=0x7FFFFF)
+        self.dest_addr = ValidatingLineEdit(min_value=0x000000, max_value=0xFFFFFF)
 
         size_label = QLabel("Size")
         self.size = QComboBox()
@@ -30,17 +31,43 @@ class ValToMemAssignMenu(BaseCommandMenu):
         layout.addWidget(self.size)
 
         result.setLayout(layout)
+        self._shortcut_cmd: int | None = None
         return result
 
     def get_command(self) -> EventCommand:
+        value = self.value.get_value()
+        dest_addr = self.dest_addr.get_value()
+        if value is None or dest_addr is None:
+            raise CommandError("Invalid value or destination address")
+        num_bytes = self.size.currentData()
+        if num_bytes == 1 and value > 0xFF:
+            raise CommandError("Byte value must be 00-FF")
+        # Preserve / emit compact 2-byte script-mem shortcuts (0x75/0x76/0x77)
+        if 0x7F0200 <= dest_addr <= 0x7F03FF and dest_addr % 2 == 0:
+            offset = (dest_addr - 0x7F0200) // 2
+            if value == 1 and num_bytes == 1 and self._shortcut_cmd in (None, 0x75):
+                return EventCommand.generic_one_arg(0x75, offset)
+            if value == 1 and num_bytes == 2 and self._shortcut_cmd in (None, 0x76):
+                return EventCommand.generic_one_arg(0x76, offset)
+            if value == 0 and num_bytes == 1 and self._shortcut_cmd in (None, 0x77):
+                return EventCommand.generic_one_arg(0x77, offset)
         try:
-            value = int(self.value.text(), 16)
-            dest_addr = int(self.dest_addr.text(), 16)
-            return EventCommand.assign_val_to_mem(value, dest_addr, self.size.currentData())
+            return EventCommand.assign_val_to_mem(value, dest_addr, num_bytes)
         except ValueError as e:
-            print(f"ERROR: {e}")
+            raise CommandError(str(e))
 
     def apply_arguments(self, command: int, args: list):
+        self._shortcut_cmd = command if command in (0x75, 0x76, 0x77) else None
+        if command in (0x75, 0x76, 0x77):
+            if len(args) < 1:
+                return
+            value = 0 if command == 0x77 else 1
+            dest_addr = 0x7F0200 + (args[0] * 2)
+            self.value.setText(f"{value:X}")
+            self.dest_addr.setText(f"{dest_addr:06X}")
+            self.size.setCurrentIndex(1 if command == 0x76 else 0)
+            return
+
         if len(args) < 2:
             return
 

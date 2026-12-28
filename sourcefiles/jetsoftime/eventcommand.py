@@ -194,13 +194,11 @@ class EventCommand:
         x = bytearray()
         x.append(self.command)
 
-        if self.command == 0x4E:
-            x += b''.join(to_little_endian(self.args[i], self.arg_lens[i])
-                          for i in range(len(self.args)-1))
-            x += self.args[-1]
-        else:
-            x += b''.join(to_little_endian(self.args[i], self.arg_lens[i])
-                          for i in range(len(self.args)))
+        for arg, arg_len in zip(self.args, self.arg_lens):
+            if isinstance(arg, (bytes, bytearray)):
+                x += arg
+            else:
+                x += to_little_endian(arg, arg_len)
 
         return x
 
@@ -249,7 +247,8 @@ class EventCommand:
     @staticmethod
     def change_location(location, x_coord, y_coord, facing=0,
                         unk=0, wait_vblank=True, variant_override=None,
-                        platform: 'Platform' = None) -> EventCommand:
+                        platform: 'Platform' = None,
+                        high_bits: int = 0) -> EventCommand:
         # There are many different change location commands.  I'll update this
         # as I understand their differences.
         if wait_vblank:
@@ -272,9 +271,10 @@ class EventCommand:
             ret_cmd.args = [location, facing, x_coord, y_coord]
         else:
             ret_cmd.args = [0, 0, 0]
-            ret_cmd.args[0] = (facing & 0x03) << 0xB
+            ret_cmd.args[0] = (high_bits & 0x07) << 0xD
+            ret_cmd.args[0] |= (facing & 0x03) << 0xB
             ret_cmd.args[0] |= (unk & 0x03) << 0x9
-            ret_cmd.args[0] |= location
+            ret_cmd.args[0] |= (location & 0x1FF)
             ret_cmd.args[1] = x_coord
             ret_cmd.args[2] = y_coord
 
@@ -294,22 +294,18 @@ class EventCommand:
 
     @staticmethod
     def load_pc_in_party(pc_id: int) -> EventCommand:
-        if pc_id == 0:
-            cmd_id = 0x57
-        elif pc_id == 1:
-            cmd_id = 0x5C
-        elif pc_id == 2:
-            cmd_id = 0x62
-        elif pc_id == 3:
-            cmd_id = 0x6A
-        elif pc_id == 4:
-            cmd_id = 0x68
-        elif pc_id == 5:
-            cmd_id = 0x6C
-        elif pc_id == 6:
-            cmd_id = 0x6D
-
-        return EventCommand.generic_zero_arg(cmd_id)
+        pc_cmds = {
+            0: 0x57,
+            1: 0x5C,
+            2: 0x62,
+            3: 0x6A,
+            4: 0x68,
+            5: 0x6C,
+            6: 0x6D,
+        }
+        if pc_id in pc_cmds:
+            return EventCommand.generic_zero_arg(pc_cmds[pc_id])
+        return EventCommand.generic_one_arg(0x80, int(pc_id))
 
     @staticmethod
     def load_npc(npc_id: int) -> EventCommand:
@@ -622,7 +618,7 @@ class EventCommand:
 
     @staticmethod
     def set_storyline_counter(val: int) -> EventCommand:
-        return EventCommand.assign_val_to_mem(val, 0x7F0000, 1)
+        return EventCommand.generic_one_arg(0x5A, val)
 
     @staticmethod
     def increment_mem(script_addr: int, num_bytes: int = 1) -> EventCommand:
@@ -669,46 +665,36 @@ class EventCommand:
         if num_bytes not in (1, 2):
             raise ValueError('Num bytes must be 1 or 2')
 
-        if is_script_mem(from_addr) and is_script_mem(to_addr):
+        from_is_script = is_script_mem(from_addr) and from_addr % 2 == 0
+        to_is_script = is_script_mem(to_addr) and to_addr % 2 == 0
+        from_is_7f = 0x7F0000 <= from_addr <= 0x7FFFFF
+        to_is_7f = 0x7F0000 <= to_addr <= 0x7FFFFF
+
+        if from_is_script and to_is_script:
             # arg 1: offset of from_addr
             # arg 2: offset of to_addr
             cmd_args = [get_offset(from_addr), get_offset(to_addr)]
-            if num_bytes == 1:
-                cmd_id = 0x51
-            else:
-                cmd_id = 0x52
-        elif is_local_mem(from_addr) and is_script_mem(to_addr):
+            cmd_id = 0x51 if num_bytes == 1 else 0x52
+        elif from_is_7f and to_is_script:
             # arg 1: from_addr - 0x7F0000
             # arg 2: offset of to_addr
             cmd_args = [from_addr - 0x7F0000, get_offset(to_addr)]
-            if num_bytes == 1:
-                cmd_id = 0x53
-            else:
-                cmd_id = 0x54
-        elif is_script_mem(from_addr) and is_local_mem(to_addr):
+            cmd_id = 0x53 if num_bytes == 1 else 0x54
+        elif from_is_script and to_is_7f:
             # arg 1: offset of from_addr
             # arg 2: to_addr - 0x7F0000
             cmd_args = [get_offset(from_addr), to_addr - 0x7F0000]
-            if num_bytes == 1:
-                cmd_id = 0x58
-            else:
-                cmd_id = 0x59
-        elif is_bank_7E(from_addr) and is_script_mem(to_addr):
+            cmd_id = 0x58 if num_bytes == 1 else 0x59
+        elif 0 <= from_addr <= 0xFFFFFF and to_is_script:
             # arg 1: from_addr (3 bytes)
-            # arg 2: (0x7F0200 - to_addr) / 2 -- check int?
+            # arg 2: offset of to_addr
             cmd_args = [from_addr, get_offset(to_addr)]
-            if num_bytes == 1:
-                cmd_id = 0x48
-            else:
-                cmd_id = 0x49
-        elif is_script_mem(from_addr) and is_memory_addr(to_addr):
+            cmd_id = 0x48 if num_bytes == 1 else 0x49
+        elif from_is_script and 0 <= to_addr <= 0xFFFFFF:
             # arg 1: to_addr (3 bytes)
-            # arg 2: (from_addr - 0x7F000) / 2
+            # arg 2: offset of from_addr
             cmd_args = [to_addr, get_offset(from_addr)]
-            if num_bytes == 1:
-                cmd_id = 0x4C
-            else:
-                cmd_id = 0x4D
+            cmd_id = 0x4C if num_bytes == 1 else 0x4D
         else:
             raise ValueError("Invalid address")
 
@@ -756,11 +742,10 @@ class EventCommand:
                   f"Truncating to {max_val}")
             val = max_val
 
-        # Make sure that the target address is in RAM - [0x7E0000, 0x7FFFFF]
-        # 0x110 and 0x111 are special addresses for disabling the menu and pause.
-        if not (0x7E0000 <= address <= 0x7FFFFF or address in [0x110, 0x111]):
-            raise SystemExit(
-                'Address not in RAM memory range [0x7E0000, 0x7FFFFF]'
+        # Ensure target address fits in 24-bit SNES address space.
+        if not (0 <= address <= 0xFFFFFF):
+            raise ValueError(
+                f'Address 0x{address:X} out of 24-bit address range [0x000000, 0xFFFFFF]'
             )
 
         # There are three types of assignments depending on the memory range
@@ -997,13 +982,11 @@ class EventCommand:
         if type == "Static":
             return EventCommand.generic_one_arg(0xAC, animation_id)
         elif type == "Normal":
-            return EventCommand.generic_one_arg(0xAB, animation_id)
+            return EventCommand.generic_one_arg(0xAA, animation_id)
         elif type == "Loop":
-            if loops == 0:
-                # Infinite loop
-                return EventCommand.generic_one_arg(0xAA, animation_id)
+            if loops == 1:
+                return EventCommand.generic_one_arg(0xAB, animation_id)
             else:
-                # Specific number of loops
                 return EventCommand.generic_two_arg(0xB7, animation_id, loops)
         else:
             raise ValueError(f"Invalid animation type: {type}")
@@ -1036,7 +1019,7 @@ class EventCommand:
     @staticmethod
     def load_ascii(index: int) -> EventCommand:
         """Load ASCII text from index."""
-        return EventCommand.generic_one_arg(0x29, index | 0x80)
+        return EventCommand.generic_one_arg(0x29, index)
 
     @staticmethod
     def change_palette(palette: int) -> EventCommand:
@@ -1303,60 +1286,60 @@ class EventCommand:
         return EventCommand.generic_one_arg(0x0E, flags)
 
     @staticmethod
-    def move_toward_object(target_id: int, distance: int, is_pc: bool = False, keep_facing: bool = False) -> EventCommand:
+    def move_toward_object(target_id: int, distance: int = 0, is_pc: bool = False, keep_facing: bool = False) -> EventCommand:
         """Move toward an object or PC.
         
         Args:
-            target_id: Object number (0-FF) or PC number (1-6)
-            distance: Distance to move
+            target_id: Object number (0-7F) or PC number (0-6)
+            distance: Distance to move (used for Normal mode 0x98/0x99 only)
             is_pc: True if target is a PC, False if target is an object
-            keep_facing: True to maintain current facing during movement
+            keep_facing: True for Vector mode (0x9E/0x9F, 1 arg), False for Normal (0x98/0x99, 2 args)
         """
-        if is_pc and not 1 <= target_id <= 6:
-            raise ValueError("PC number must be between 1 and 6")
-        elif not is_pc and not 0 <= target_id <= 0xFF:
-            raise ValueError("Object number must be between 0 and FF")
-            
+        if is_pc and not 0 <= target_id <= 6:
+            raise ValueError("PC number must be between 0 and 6")
+        elif not is_pc and not 0 <= target_id <= 0x7F:
+            raise ValueError("Object number must be between 0 and 7F")
+
+        if keep_facing:
+            cmd_id = 0x9F if is_pc else 0x9E
+            return EventCommand.generic_one_arg(cmd_id, target_id * 2)
+
         if not 0 <= distance <= 0xFF:
             raise ValueError("Distance must be between 0 and FF")
-            
-        if is_pc:
-            cmd_id = 0x9F if keep_facing else 0x99
-        else:
-            cmd_id = 0x9E if keep_facing else 0x98
-            
-        return EventCommand.generic_two_arg(cmd_id, target_id, distance)
+
+        cmd_id = 0x99 if is_pc else 0x98
+        return EventCommand.generic_two_arg(cmd_id, target_id * 2, distance)
 
     @staticmethod
     def follow_target(target_id: int, is_pc: bool = False, repeat: bool = False) -> EventCommand:
         """Follow an object or PC.
         
         Args:
-            target_id: Object number (0-FF) or PC number (1-6)
+            target_id: Object number (0-7F) or PC number (0-6)
             is_pc: True if target is a PC, False if target is an object
             repeat: True for continuous following (B5/B6), False for one-time (94/95)
         """
         if is_pc:
-            if not 1 <= target_id <= 6:
-                raise ValueError("PC number must be between 1 and 6")
+            if not 0 <= target_id <= 6:
+                raise ValueError("PC number must be between 0 and 6")
             cmd_id = 0xB6 if repeat else 0x95
         else:
-            if not 0 <= target_id <= 0xFF:
-                raise ValueError("Object number must be between 0 and FF")
+            if not 0 <= target_id <= 0x7F:
+                raise ValueError("Object number must be between 0 and 7F")
             cmd_id = 0xB5 if repeat else 0x94
             
-        return EventCommand.generic_one_arg(cmd_id, target_id)
+        return EventCommand.generic_one_arg(cmd_id, target_id * 2)
 
     @staticmethod
     def follow_pc_at_distance(pc_id: int) -> EventCommand:
         """Follow a PC while maintaining distance.
         
         Args:
-            pc_id: PC number (1-6)
+            pc_id: PC number (0-6)
         """
-        if not 1 <= pc_id <= 6:
-            raise ValueError("PC number must be between 1 and 6")
-        return EventCommand.generic_one_arg(0x8F, pc_id)
+        if not 0 <= pc_id <= 6:
+            raise ValueError("PC number must be between 0 and 6")
+        return EventCommand.generic_one_arg(0x8F, pc_id * 2)
 
     @staticmethod
     def set_speed(speed: int) -> EventCommand:
@@ -1559,17 +1542,27 @@ class EventCommand:
     # Add to EventCommand class
 
     @staticmethod
-    def color_add(color: int, intensity: int, add_sub_mode: bool = False) -> EventCommand:
-        """Create a color addition command.
+    def color_add(color: int, intensity: int, add_sub_mode: bool = False,
+                  duration: int = 0) -> EventCommand:
+        """Create a color addition command (0xF1).
         
         Args:
-            color: BGR color (3 bits)
-            intensity: Color intensity (0-1F)
-            add_sub_mode: Whether to use add/sub mode (adds additional byte)
+            color: BGR color (3 bits, 0-7)
+            intensity: Color intensity (5 bits, 0-1F)
+            add_sub_mode: True for subtract (-), False for add (+)
+            duration: Duration in 1/16s ticks (7 bits, 0-7F)
         """
-        command = EventCommand.generic_command(0xF1, (color << 5) | (intensity & 0x1F))
-        if add_sub_mode:
-            command.args.append(0x80)
+        first_byte = ((color & 0x7) << 5) | (intensity & 0x1F)
+        command = event_commands[0xF1].copy()
+        if first_byte == 0:
+            command.arg_lens = [1]
+            command.num_args = 1
+            command.args = [0]
+        else:
+            second_byte = (0x80 if add_sub_mode else 0) | (duration & 0x7F)
+            command.arg_lens = [1, 1]
+            command.num_args = 2
+            command.args = [first_byte, second_byte]
         return command
         
     @staticmethod 
@@ -3005,7 +2998,7 @@ event_commands[0x99] = \
                  EventCommandSubtype.MOVE_TOWARD_OBJ)
 
 event_commands[0x9A] = \
-    EventCommand(0x9A, 4, [1, 1, 1],
+    EventCommand(0x9A, 3, [1, 1, 1],
                  ['xx: X-coordinate',
                   'yy: Y-coordinate',
                   'mm: Distance to travel'],
@@ -3038,7 +3031,7 @@ event_commands[0x9D] = \
                  EventCommandSubtype.VECTOR_MOVE_FROM_MEM)
 
 event_commands[0x9E] = \
-    EventCommand(0x9D, 1, [1],
+    EventCommand(0x9E, 1, [1],
                  ['oo: Object (/2) to move to'],
                  'Vector Move to Object',
                  'Move to given object. Does not change facing.  ' +
@@ -3047,7 +3040,7 @@ event_commands[0x9E] = \
                  EventCommandSubtype.MOVE_TOWARD_OBJ)
 
 event_commands[0x9F] = \
-    EventCommand(0x9D, 1, [1],
+    EventCommand(0x9F, 1, [1],
                  ['oo: Object (/2) to move to'],
                  'Vector Move to Object',
                  'Move to given object. Does not change facing.  ' +
@@ -3183,14 +3176,18 @@ event_commands[0xB1] = \
                  'Break',
                  'End command for arbitrary access contexts.  ' +
                  'Sets conditions for loops to end.  ' +
-                 'Advances to next command.')
+                 'Advances to next command.',
+                 EventCommandType.END,
+                 EventCommandSubtype.END)
 
 event_commands[0xB2] = \
     EventCommand(0xB2, 0, [],
                  [],
                  'End',
                  'End command for arbitrary access contexts.  ' +
-                 'Sets conditions for loops to end.')
+                 'Sets conditions for loops to end.',
+                 EventCommandType.END,
+                 EventCommandSubtype.END)
 
 event_commands[0xB3] = \
     EventCommand(0xB3, 0, [],
@@ -3481,7 +3478,7 @@ event_commands[0xD7] = \
                  'Get Item Quantity',
                  'Get quantity of item in inventory.',
                  EventCommandType.INVENTORY,
-                 EventCommandSubtype.EQUIP)
+                 EventCommandSubtype.GET_AMOUNT)
 
 event_commands[0xD8] = \
     EventCommand(0xD8, 2, [1, 1],
@@ -3881,11 +3878,23 @@ def get_command(buf: bytes, offset: int = 0,
         if scene == 0x97:
             command.arg_lens = [1, 1, 1, 1]
 
+    # Keep num_args synchronized with any variable-length arg_lens overrides.
+    command.num_args = len(command.arg_lens)
+
     # Now we can use arg_lens to extract the args
     pos = offset + 1
     command.args = []
 
-    if command.command == 0x4E:
+    has_trailing_blob = (
+        command.command == 0x4E
+        or (
+            platform != Platform.PC
+            and command.command in (0x2E, 0x88)
+            and (buf[offset + 1] >> 4) == 8
+        )
+    )
+
+    if has_trailing_blob:
         for i in command.arg_lens[0:-1]:
             command.args.append(get_value_from_bytes(buf[pos:pos+i]))
             pos += i

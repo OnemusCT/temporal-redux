@@ -59,7 +59,7 @@ class DrawStatusMenu(BaseCommandMenu):
             return EventCommand.set_own_drawing_status(True)
         elif status == "Hide":
             use_7e = self.variant.currentIndex() == 1
-            return EventCommand.set_own_drawing_status(False, 0x7E if use_7e else 0x91)
+            return EventCommand.set_own_drawing_status(False, use_7e)
         else:  # Remove
             return EventCommand.remove_object(self.obj_id.get_value())
             

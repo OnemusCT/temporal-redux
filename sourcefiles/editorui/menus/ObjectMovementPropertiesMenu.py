@@ -10,8 +10,8 @@ class ObjectMovementPropertiesMenu(BaseCommandMenu):
         result = QWidget()
         layout = QVBoxLayout()
 
-        self.through_walls = QCheckBox("Through Walls")
-        self.through_pcs = QCheckBox("Through PCs")
+        self.through_walls = QCheckBox("Obeys Solidity (Around Walls)")
+        self.through_pcs = QCheckBox("Around PCs")
 
         layout.addWidget(self.through_walls)
         layout.addWidget(self.through_pcs)

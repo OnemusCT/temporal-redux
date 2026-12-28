@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
 
 
 _SPECIAL_ITEMS = [
-    "Black Circle (90)",
+    "Portal Open / Black Circle (90)",
     "Mode 91",
     "Left-Right Swipe Open (92)",
     "Right-Left Swipe Open (93)",
@@ -17,6 +17,13 @@ _SPECIAL_ITEMS = [
     "Reset (96)",
     "Mode 97",
     "Mode 98",
+    "Mode 99",
+    "Mode 9A",
+    "Massive Portal (9B)",
+    "Mode 9C",
+    "Reset 7E0154 Bit 02 (9D)",
+    "Reality Distortion (9E)",
+    "New Game+ (9F)",
 ]
 
 # Indices in _SPECIAL_ITEMS that have 3 extra param bytes (0x90 and 0x97)
@@ -42,7 +49,7 @@ class Mode7Menu(BaseCommandMenu):
 
         scene_page = QWidget()
         scene_layout = QFormLayout()
-        self.scene_field = ValidatingLineEdit(min_value=0, max_value=0x89)
+        self.scene_field = ValidatingLineEdit(min_value=0, max_value=0x8F)
         scene_layout.addRow("Scene", self.scene_field)
         scene_page.setLayout(scene_layout)
         self.stack.addWidget(scene_page)
@@ -93,6 +100,7 @@ class Mode7Menu(BaseCommandMenu):
             scene_byte = 0x90 + idx
             if idx in _HAS_PARAMS:
                 cmd.arg_lens = [1, 1, 1, 1]
+                cmd.num_args = 4
                 cmd.args = [
                     scene_byte,
                     self._param_fields[0].get_value(),
@@ -101,6 +109,7 @@ class Mode7Menu(BaseCommandMenu):
                 ]
             else:
                 cmd.arg_lens = [1]
+                cmd.num_args = 1
                 cmd.args = [scene_byte]
         return cmd
 

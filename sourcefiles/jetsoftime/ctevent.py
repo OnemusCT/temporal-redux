@@ -74,6 +74,16 @@ _DESTINATION_CODE_OFFSET = 0xFFD9
 _BETA_PROBE_OFFSET = 0xFF05
 _BETA_PROBE_VALUE = 0xC7
 
+# Chrono Trigger's SNES decompressed event RAM buffer is 0x1700 (5888) bytes.
+_MAX_SNES_EVENT_SIZE = 0x1700
+
+_OBJ_REF_CMDS = [
+    0x02, 0x03, 0x04, 0x0A, 0x0B, 0x0C,
+    0x1E, 0x1F, 0x21, 0x23, 0x25, 0x26,
+    0x27, 0x28, 0x7C, 0x7D, 0x94, 0x98,
+    0x9E, 0xA8, 0xB5,
+]
+
 
 def detect_region(rom: ByteString) -> Region:
     """The Region a rom's own SNES header identifies as. Any
@@ -760,6 +770,16 @@ class Event:
         self.set_function_new(obj_id, first_empty, ev_func)
         return first_empty
 
+    def init_function(self, obj_id: int, func_id: int) -> None:
+        '''Initialize an empty or linked non-Startup function slot (e.g. Activate
+        or Touch) with a single Return command so it becomes editable.'''
+        if not (0 <= func_id < 16):
+            raise ValueError(f"Invalid function id: {func_id}")
+        if self._function_is_real(obj_id, func_id):
+            raise ValueError("Function already has its own bytecode.")
+        ev_func = EF.from_bytearray(bytearray([0x00]), self.platform)
+        self.set_function_new(obj_id, func_id, ev_func)
+
     def remove_function(self, obj_id: int, func_id: int) -> None:
         '''Remove an arbitrary function by erasing its bytecode and marking the slot empty.'''
         if func_id < 3:
@@ -1102,6 +1122,13 @@ class Event:
 
         obj_len = end-start
 
+        # Snapshot original object start offsets before mutating the table so
+        # dangling cross-object links pointing inside [start, end) can be
+        # safely reset to their owning object's post-shift Startup pointer.
+        owner_starts = [
+            self.get_object_start(i) for i in range(self.num_objects)
+        ]
+
         # Shift all surviving pointers based on whether their target lies at
         # or after the deleted object's bytecode (handles cross-object links).
         for ptr in range(0, 32*self.num_objects, 2):
@@ -1110,6 +1137,13 @@ class Event:
             ptr_loc = get_value_from_bytes(self.data[ptr:ptr+2])
             if ptr_loc >= end:
                 new_loc = ptr_loc - obj_len - 32
+            elif ptr_loc >= start:
+                owner_st = owner_starts[ptr // 32]
+                new_loc = (
+                    owner_st - obj_len - 32
+                    if owner_st >= end
+                    else owner_st - 32
+                )
             else:
                 new_loc = ptr_loc - 32
             self.data[ptr:ptr+2] = to_little_endian(new_loc, 2)
@@ -1128,25 +1162,25 @@ class Event:
     def set_string_index(self, rom_ptr: int):
 
         start = self.get_function_start(0, 0)
-        end = self.get_function_end(0, 0)
+        end = len(self.data)
+        str_ind_bytes = to_little_endian(rom_ptr, 3)
 
-        pos, _ = self.find_command_opt([0xB8], start, end)
+        pos = start
+        found = False
+        while pos < end:
+            found_pos, cmd = self.find_command_opt([0xB8], pos, end)
+            if found_pos is None:
+                break
+            self.data[found_pos+1:found_pos+4] = str_ind_bytes
+            found = True
+            pos = found_pos + len(cmd)
 
-        # TODO: Worry whether there are multiple string index commands.
-        #       Should keep searching and delete extra ones.
-        if pos is None:
-            # No string index set
-            if not self.strings:
-                # No strings set.  Do nothing probably.
-                pass
-            else:
+        if not found:
+            if self.strings:
                 # The script started with no strings, but we added one.
-                # Insert a string index command
+                # Insert a string index command at Startup.
                 cmd = EC.set_string_index(rom_ptr)
                 self.insert_commands(cmd.to_bytearray(), start)
-        else:
-            str_ind_bytes = to_little_endian(rom_ptr, 3)
-            self.data[pos+1:pos+4] = str_ind_bytes
 
     def find_command_opt(
             self, cmd_ids: list[int],
@@ -1348,14 +1382,12 @@ class Event:
         pos: Optional[int] = self.get_function_start(0, 0)
         end = len(self.data)
         while True:
-            (pos, cmd) = self.find_command_opt([2, 3, 4],
+            (pos, cmd) = self.find_command_opt(_OBJ_REF_CMDS,
                                                pos, end)
             if pos is None:
                 break
 
-            if cmd.args[0] > 2*deleted_obj:
-                # print(f"shifted [{pos:04X}] " + str(cmd))
-                # input()
+            if cmd.args and cmd.args[0] > 2*deleted_obj:
                 self.data[pos+1] -= 2
 
             pos += len(cmd)
@@ -1696,15 +1728,29 @@ class ScriptManager:
 
         spaceman = self.fsrom.space_manager
 
-        freed_script_ptr = self.free_script(loc_id) if free_old else None
-
         script = self.get_script(loc_id)
+        raw_bytes = script.get_bytearray()
+        if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
+            raise ValueError(
+                f"Location 0x{loc_id:03X} event packet size "
+                f"(0x{len(raw_bytes):X} bytes) exceeds maximum SNES buffer "
+                f"size of 0x{_MAX_SNES_EVENT_SIZE:X} bytes."
+            )
+
+        freed_script_ptr = self.free_script(loc_id) if free_old else None
 
         if script.modified_strings:
             self._allocate_and_write_strings(script)
+            raw_bytes = script.get_bytearray()
+            if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
+                raise ValueError(
+                    f"Location 0x{loc_id:03X} event packet size "
+                    f"(0x{len(raw_bytes):X} bytes) exceeds maximum SNES buffer "
+                    f"size of 0x{_MAX_SNES_EVENT_SIZE:X} bytes."
+                )
 
         # The rest is mostly straightforward
-        compr_event = compress(script.get_bytearray())
+        compr_event = compress(raw_bytes)
 
         # Prefer reusing the space this same location's own old script just
         # vacated: an edit that doesn't grow past what was already there
@@ -1749,15 +1795,26 @@ class ScriptManager:
         """
         spaceman = self.fsrom.space_manager
 
+        unplaced: list[LocID] = []
         payloads: dict[LocID, bytearray] = {}
+        placeable_ids: list[LocID] = []
         for loc_id in loc_ids:
             script = self.get_script(loc_id)
+            raw_bytes = script.get_bytearray()
+            if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
+                unplaced.append(loc_id)
+                continue
             if script.modified_strings:
                 self._allocate_and_write_strings(script)
-            payloads[loc_id] = compress(script.get_bytearray())
+                raw_bytes = script.get_bytearray()
+                if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
+                    unplaced.append(loc_id)
+                    continue
+            payloads[loc_id] = compress(raw_bytes)
+            placeable_ids.append(loc_id)
 
         relocating: list[tuple[LocID, int]] = []
-        for loc_id in loc_ids:
+        for loc_id in placeable_ids:
             # Read the old length before storing anything: free_script()
             # reads orig_len_dict and _store_compiled_script() overwrites it.
             original_length = self.orig_len_dict[loc_id]
@@ -1767,7 +1824,6 @@ class ScriptManager:
             else:
                 relocating.append((loc_id, original_ptr))
 
-        unplaced: list[LocID] = []
         for loc_id, original_ptr in sorted(
                 relocating, key=lambda pair: -len(payloads[pair[0]])):
             compr_event = payloads[loc_id]

@@ -332,8 +332,57 @@ class CommandModel(QAbstractItemModel):
                 if preserved_jump is not None and preserved_jump > 1:
                     insert_cmd = new_command.copy()
                     insert_cmd.args[-1] = 1
-                script.insert_commands(insert_cmd.to_bytearray(), item.address)
-                script.delete_commands(item.address + len(insert_cmd), 1)
+
+                # Backward jumps (0x11) whose target is item.address must keep
+                # pointing at item.address after replacement.  Because
+                # insert_commands() only extends backward jumps with
+                # jump_target < before_pos, record any backward jumps targeting
+                # item.address beforehand and bump them by len(insert_cmd)
+                # right after insertion so the subsequent delete_commands()
+                # lands them back on item.address (net delta = new_len - old_len).
+                back_jump_positions: list[int] = []
+                if script.num_objects > 0:
+                    scan_pos = script.get_object_start(0)
+                    while True:
+                        scan_pos, jmp_cmd = script.find_command_opt(
+                            EventCommand.back_jump_commands, scan_pos
+                        )
+                        if scan_pos is None:
+                            break
+                        if jmp_cmd.args and jmp_cmd.arg_lens and scan_pos != item.address:
+                            jmp_target = scan_pos + len(jmp_cmd) - jmp_cmd.args[-1] - 1
+                            if jmp_target == item.address:
+                                back_jump_positions.append(scan_pos)
+                        scan_pos += len(jmp_cmd)
+
+                new_bytes = insert_cmd.to_bytearray()
+                new_len = len(new_bytes)
+                old_cmd = get_command(script.data, item.address, script.platform)
+                old_len = len(old_cmd)
+
+                # Pre-validate that final offsets after net delta stay in 0..255
+                net_delta = new_len - old_len
+                for jmp_pos in back_jump_positions:
+                    jmp_cmd = get_command(script.data, jmp_pos, script.platform)
+                    final_off = jmp_cmd.args[-1] + net_delta
+                    if not (0 <= final_off <= 0xFF):
+                        raise ValueError(
+                            f"Backward jump at 0x{jmp_pos:04X} out of range (0..255): {final_off}"
+                        )
+
+                script.insert_commands(new_bytes, item.address)
+                script.delete_commands(item.address + new_len, 1)
+
+                # After insert (+0 to these jumps) and delete (-old_len to these
+                # jumps because their shifted target hit item.address + new_len),
+                # each jump was decremented by old_len; add new_len so net is
+                # (new_len - old_len), keeping target == item.address.
+                for jmp_pos in back_jump_positions:
+                    final_pos = jmp_pos + net_delta
+                    jmp_cmd = get_command(script.data, final_pos, script.platform)
+                    arg_offset = len(jmp_cmd) - jmp_cmd.arg_lens[-1]
+                    script.data[final_pos + arg_offset] += new_len
+
                 if preserved_jump is not None and preserved_jump > 1:
                     if not (0 <= preserved_jump <= 0xFF):
                         raise ValueError(
@@ -635,6 +684,11 @@ class CommandModel(QAbstractItemModel):
     def append_function(self, obj_id: int) -> None:
         script = self._backend.get_script(self._location_id)
         script.append_function(obj_id)
+        self._sync_all_from_backend()
+
+    def init_function(self, obj_id: int, func_id: int) -> None:
+        script = self._backend.get_script(self._location_id)
+        script.init_function(obj_id, func_id)
         self._sync_all_from_backend()
 
     def remove_function(self, obj_id: int, func_id: int) -> None:

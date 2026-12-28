@@ -18,6 +18,7 @@ from PyQt6.QtGui import QShortcut, QKeySequence
 from gamebackend import GameBackend, SnesBackend
 from pcbackend import PcBackend
 from jetsoftime.eventcommand import EventCommand, event_commands
+from jetsoftime.eventfunction import EventFunction as EF
 from editorui.commandgroups import event_command_groupings, EventCommandType, EventCommandSubtype
 import editorui.commandmenus as cm
 from editorui.commanditemmodel import CommandModel
@@ -479,13 +480,18 @@ class EventViewer(QMainWindow):
         return layout
 
     def on_new_object_pressed(self):
-        """Append a new empty object to the current script."""
+        """Append a new object with an editable Startup/Idle function."""
         loc_id = self.location_selector.currentData()
         script = self.state.backend.get_script(loc_id)
         if script.num_objects >= 0x40:
             self.command_label.setText("Error: cannot have more than 0x40 objects")
             return
-        script.append_empty_object()
+        new_obj_id = script.append_empty_object()
+        # Give Startup/Idle a Return command so the object has real bytecode
+        # instead of being treated as an unresolved link.
+        script.set_function_new(
+            new_obj_id, 0, EF.from_bytearray(bytearray([0x00]), script.platform)
+        )
         self.model.change_location(loc_id)
         self.tree.expandAll()
         last_row = self.model.rowCount(QModelIndex()) - 1
@@ -964,12 +970,21 @@ class EventViewer(QMainWindow):
             object_item = item.parent
             obj_id = self.model._root_item.children.index(object_item)
             func_id = getattr(item, 'func_id', None)
+            loc_id = self.location_selector.currentData()
+            script = self.state.backend.get_script(loc_id)
             if func_id is not None and func_id >= 3:
                 act = menu.addAction("Remove Function")
                 act.triggered.connect(
                     lambda checked, oid=obj_id, fid=func_id: self.on_remove_function_pressed(oid, fid)
                 )
-            if func_id is not None and item.is_link and item.link_target is not None:
+            if func_id is not None and item.is_link and func_id != 0:
+                act_init = menu.addAction("Initialize Function")
+                act_init.triggered.connect(
+                    lambda checked, oid=obj_id, fid=func_id: self.on_init_function_pressed(oid, fid)
+                )
+            if func_id is not None and item.is_link and func_id != 0 and (
+                item.link_target is not None or script._function_is_linked(obj_id, func_id)
+            ):
                 act = menu.addAction("Break Link")
                 act.triggered.connect(
                     lambda checked, oid=obj_id, fid=func_id: self.on_break_link_pressed(oid, fid)
@@ -1007,6 +1022,14 @@ class EventViewer(QMainWindow):
     def on_break_link_pressed(self, obj_id: int, func_id: int) -> None:
         try:
             self.model.break_link(obj_id, func_id)
+        except ValueError as e:
+            self.command_label.setText(str(e))
+            return
+        self.tree.expandAll()
+
+    def on_init_function_pressed(self, obj_id: int, func_id: int) -> None:
+        try:
+            self.model.init_function(obj_id, func_id)
         except ValueError as e:
             self.command_label.setText(str(e))
             return

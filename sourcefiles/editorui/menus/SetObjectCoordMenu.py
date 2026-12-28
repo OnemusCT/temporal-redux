@@ -1,4 +1,5 @@
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
+from editorui.menus.CommandError import CommandError
 from editorui.menus.ValidatingLineEdit import ValidatingLineEdit
 from jetsoftime.eventcommand import EventCommand
 
@@ -14,8 +15,9 @@ class SetObjectCoordMenu(BaseCommandMenu):
         type_label.setObjectName("Type")
         self.coord_type = QComboBox()
         self.coord_type.addItems(["Tiles", "Pixels"])
+        self.coord_type.currentIndexChanged.connect(self._update_limits)
         
-        # Coordinates
+        # Coordinates (0-FF for tiles, 0-FFF for 12-bit pixel coordinates in 0x8D)
         x_label = QLabel("X Coordinate")
         x_label.setObjectName("X")
         self.x_coord = ValidatingLineEdit(min_value=0, max_value=0xFF)
@@ -34,9 +36,16 @@ class SetObjectCoordMenu(BaseCommandMenu):
         result.setLayout(layout)
         return result
 
+    def _update_limits(self, index: int):
+        max_val = 0xFFF if index == 1 else 0xFF
+        self.x_coord.max_value = max_val
+        self.y_coord.max_value = max_val
+
     def get_command(self) -> EventCommand:
         x = self.x_coord.get_value()
         y = self.y_coord.get_value()
+        if x is None or y is None:
+            raise CommandError("Invalid coordinates")
         
         if self.coord_type.currentText() == "Tiles":
             return EventCommand.set_object_coordinates_tile(x, y)
@@ -51,5 +60,5 @@ class SetObjectCoordMenu(BaseCommandMenu):
                 self.y_coord.set_value(args[1])
             else:  # 0x8D
                 self.coord_type.setCurrentText("Pixels")
-                self.x_coord.set_value(args[0] >> 4)  # Divide by 16
-                self.y_coord.set_value(args[1] >> 4)  # Divide by 16
+                self.x_coord.set_value(args[0] >> 4)  # 12-bit pixel coord (0..FFF)
+                self.y_coord.set_value(args[1] >> 4)
