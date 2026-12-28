@@ -126,7 +126,7 @@ def assign_address(args) -> str:
     return "Set 0x{:02X} = {:02X}".format(args[0], args[1])
 
 def npc_movement_properties(args) -> str:
-    return "NPC Movement Properties(Through Walls: {}, Through PCs: {})".format(bool(args[0] & 1), bool(args[0] & 2))
+    return "NPC Movement Properties(Obeys Solidity: {}, Around PCs: {})".format(bool(args[0] & 1), bool(args[0] & 2))
 
 def assign_val_to_mem(args) -> str:
     return "Set {} = {:02X}".format(address_offset(args[1]), args[0])
@@ -165,16 +165,16 @@ def reset_bit(args) -> str:
     return "Reset bit {:02X} in {}".format(args[0], address_offset(args[1]))
 
 def set_local_bit(args) -> str:
-    if args[0] == 0x80:
-        return "Set bit in local memory 0x{:02X}".format(args[1] + 0x100)
+    if args[0] & 0x80:
+        return "Set bit {:02X} in {}".format(args[0] & 0x07, local_address_offset(args[1] + 0x100))
     else:
-        return "Set bit {:02X} in {}".format(args[0], local_address_offset(args[1]))
+        return "Set bit {:02X} in {}".format(args[0] & 0x07, local_address_offset(args[1]))
 
 def reset_local_bit(args) -> str:
-    if args[0] == 0x80:
-        return "Reset bit in local memory 0x{:02X}".format(args[1] + 0x100)
+    if args[0] & 0x80:
+        return "Reset bit {:02X} in {}".format(args[0] & 0x07, local_address_offset(args[1] + 0x100))
     else:
-        return "Reset bit {:02X} in {}".format(args[0], local_address_offset(args[1]))
+        return "Reset bit {:02X} in {}".format(args[0] & 0x07, local_address_offset(args[1]))
 
 def reset_bits(args) -> str:
     return "Keep bits {:02X} in {}".format(args[0], address_offset(args[1]))
@@ -266,7 +266,7 @@ def set_npc_solid(args) -> str:
     if args[0] & 0x01:
         properties.append("solid")
     if args[0] & 0x02:
-        properties.append("through_walls")
+        properties.append("pushable")
     props_str = ", ".join(properties) if properties else "none"
     return "Set NPC solidity ({})".format(props_str)
 
@@ -328,7 +328,7 @@ def remove_item(args) -> str:
     return "Remove {}".format(lu.items.get(args[0], f"Unknown(0x{args[0]:02X})"))
 
 def equip_item(args) -> str:
-    return "Equip {} on {}".format(lu.items.get(args[0], f"Unknown(0x{args[0]:02X})"), get_pc(args[1]))
+    return "Equip {} on {}".format(lu.items.get(args[1], f"Unknown(0x{args[1]:02X})"), get_pc(args[0]))
 
 def item_quantity(args) -> str:
     return "Get {} quantity into 0x{:02X}".format(lu.items.get(args[0], f"Unknown(0x{args[0]:02X})"), args[1])
@@ -340,10 +340,13 @@ def goto_backward(args, curr_bytes) -> str:
     return "Goto(0x{:02X})".format(curr_bytes - args[-1] + 1)
 
 def change_location(args) -> str:
+    loc_id = args[0] & 0x1FF
+    x_coord = args[2] if len(args) >= 4 else args[1]
+    y_coord = args[3] if len(args) >= 4 else args[2]
     for (id, name) in lu.locations:
-        if args[0] == id:
-            return "Change Location({}, {},{})".format(name, args[1], args[2])
-    return "Change Location({:02X}, {},{})".format(args[0], args[1], args[2])
+        if loc_id == id:
+            return "Change Location({}, {},{})".format(name, x_coord, y_coord)
+    return "Change Location({:02X}, {},{})".format(loc_id, x_coord, y_coord)
 
 def if_storyline(args) -> str:
     return "If(Storyline < {})".format(get_storyline_text(args[0]))
@@ -459,15 +462,15 @@ _command_to_text = {
     0x1B: "Set NPC Facing Left",
     0x1C: get_result_7f0000,
     0x1D: "Set NPC Facing Right",
-    0x1E: "Set NPC ({}) Facing Up",
-    0x1F: "Set NPC ({}) Facing Down",
+    0x1E: lambda args: "Set NPC (Obj{:02X}) Facing Up".format(val_to_obj(args[0])),
+    0x1F: lambda args: "Set NPC (Obj{:02X}) Facing Down".format(val_to_obj(args[0])),
     0x20: load_pc,
     0x21: load_obj_coords,
     0x22: load_pc_coords,
     0x23: load_obj_facing,
     0x24: load_pc_facing,
-    0x25: "Set NPC({}) Facing Left",
-    0x26: "Set NPC({}) Facing Right",
+    0x25: lambda args: "Set NPC (Obj{:02X}) Facing Left".format(val_to_obj(args[0])),
+    0x26: lambda args: "Set NPC (Obj{:02X}) Facing Right".format(val_to_obj(args[0])),
     0x27: if_visible,
     0x28: if_battle_range,
     0x29: "Load Ascii Text({:02X})",
@@ -547,6 +550,8 @@ _command_to_text = {
     0x77: reset_byte,
     0x78: pc_copy16_local_ext,
     0x7A: npc_jump,
+    0x7C: lambda args: "Enable object drawing (Obj{:02X})".format(val_to_obj(args[0])),
+    0x7D: lambda args: "Disable object drawing (Obj{:02X})".format(val_to_obj(args[0])),
     0x7F: random,
     0x80: load_pc_extended,
     0x81: load_pc_forced,
@@ -583,8 +588,8 @@ _command_to_text = {
     0xA7: "Set NPC facing from 0x{:02X}",
     0xA8: "Face object {:02X}",
     0xA9: face_pc,
-    0xAA: "Play looping animation {:02X}",
-    0xAB: "Play animation {:02X}",
+    0xAA: "Play animation {:02X}",
+    0xAB: "Play looping animation {:02X}",
     0xAC: "Play static animation {:02X}",
     0xAD: "Pause for {:02X}/16 seconds",
     0xAE: "Reset animation",
@@ -628,6 +633,10 @@ _command_to_text = {
     0xD8: "Start battle (flags: {:02X} {:02X})",
     0xD9: "Move party to ({},{}) ({},{}) ({},{})",
     0xDA: "Enable party follow",
+    0xDC: change_location,
+    0xDD: change_location,
+    0xDE: change_location,
+    0xDF: change_location,
     0xE0: change_location,
     0xE1: change_location,
     0xE3: "Set explore mode {:02X}",

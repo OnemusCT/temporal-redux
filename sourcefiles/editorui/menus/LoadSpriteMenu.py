@@ -18,13 +18,13 @@ class LoadSpriteMenu(BaseCommandMenu):
         self.sprite_type.addItems(["PC (party)", "PC (always)", "NPC", "Enemy"])
         self.sprite_type.currentIndexChanged.connect(self._update_ui)
         
-        # PC selection for both PC modes
+        # PC selection for both PC modes (including Epoch = 0x07)
         pc_label = QLabel("PC")
         pc_label.setObjectName("PC")
         self.pc_select = QComboBox()
         for id, name in pcs.items():
-            if name != "Epoch":
-                self.pc_select.addItem(name, id)
+            self.pc_select.addItem(name, id)
+        self._preserve_80 = False
             
         # NPC selection
         npc_label = QLabel("NPC")
@@ -89,7 +89,10 @@ class LoadSpriteMenu(BaseCommandMenu):
         sprite_type = self.sprite_type.currentText()
         
         if sprite_type == "PC (party)":
-            return EventCommand.load_pc_in_party(self.pc_select.currentData())
+            pc_id = self.pc_select.currentData()
+            if self._preserve_80:
+                return EventCommand.generic_one_arg(0x80, int(pc_id))
+            return EventCommand.load_pc_in_party(pc_id)
         elif sprite_type == "PC (always)":
             return EventCommand.load_pc_always(self.pc_select.currentData())
         elif sprite_type == "NPC":
@@ -102,6 +105,7 @@ class LoadSpriteMenu(BaseCommandMenu):
             )
             
     def apply_arguments(self, command: int, args: list):
+        self._preserve_80 = (command == 0x80)
         if command in [0x57, 0x5C, 0x62, 0x68, 0x6A, 0x6C, 0x6D]:
             # PC (party) commands
             self.sprite_type.setCurrentText("PC (party)")
@@ -114,13 +118,29 @@ class LoadSpriteMenu(BaseCommandMenu):
                 0x6C: 5,  # Ayla
                 0x6D: 6   # Magus
             }
-            self.pc_select.setCurrentIndex(pc_map[command])
+            idx = self.pc_select.findData(pc_map[command])
+            if idx >= 0:
+                self.pc_select.setCurrentIndex(idx)
+
+        elif command == 0x80:
+            # PC (party) 2-byte extended form
+            self.sprite_type.setCurrentText("PC (party)")
+            if len(args) >= 1:
+                idx = self.pc_select.findData(args[0])
+                if idx < 0:
+                    self.pc_select.addItem(f"PC 0x{args[0]:02X}", args[0])
+                    idx = self.pc_select.count() - 1
+                self.pc_select.setCurrentIndex(idx)
             
         elif command == 0x81:
             # PC (always)
             self.sprite_type.setCurrentText("PC (always)")
             if len(args) >= 1:
-                self.pc_select.setCurrentIndex(args[0])
+                idx = self.pc_select.findData(args[0])
+                if idx < 0:
+                    self.pc_select.addItem(f"PC 0x{args[0]:02X}", args[0])
+                    idx = self.pc_select.count() - 1
+                self.pc_select.setCurrentIndex(idx)
                 
         elif command == 0x82:
             # NPC

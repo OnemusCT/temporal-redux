@@ -44,14 +44,15 @@ class AnimationMenu(BaseCommandMenu):
 
     def validate(self) -> bool:
         """Validate all inputs before creating command."""
-        self.clear_error()
+        self.animation_id.clear_error()
+        self.loops.clear_error()
 
         # Check animation ID
         if self.animation_id.get_value() is None:
             return False
 
         # Check loops if in loop mode
-        if self.type.currentText() == "Loop" and not self.loops.isEnabled():
+        if self.type.currentText() == "Loop" and self.loops.isEnabled():
             if self.loops.get_value() is None:
                 return False
 
@@ -83,15 +84,15 @@ class AnimationMenu(BaseCommandMenu):
             self.loops.set_value(0)
             return
 
-        # Handle other commands
-        if command == 0xAA:  # Infinite loop
-            self.animation_id.set_value(args[0])
-            self.type.setCurrentText("Loop")
-            self.loops.set_value(0)
-        elif command == 0xAB:  # Normal animation
+        # Handle other commands (CT/TF: AA=Normal, AB=Loop 1, AC=Static, B7=Loop N)
+        if command == 0xAA:  # Normal animation
             self.animation_id.set_value(args[0])
             self.type.setCurrentText("Normal")
             self.loops.set_value(0)
+        elif command == 0xAB:  # Loop 1 time
+            self.animation_id.set_value(args[0])
+            self.type.setCurrentText("Loop")
+            self.loops.set_value(1)
         elif command == 0xAC:  # Static animation
             self.animation_id.set_value(args[0])
             self.type.setCurrentText("Static")

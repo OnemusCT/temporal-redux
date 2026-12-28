@@ -26,7 +26,7 @@ class FollowTargetMenu(BaseCommandMenu):
         # Target ID input
         target_layout = QHBoxLayout()
         target_label = QLabel("Target ID:")
-        self.target_id = ValidatingLineEdit(min_value=1, max_value=6)  # Starts as PC mode
+        self.target_id = ValidatingLineEdit(min_value=0, max_value=6)  # Starts as PC mode (0=Crono..6=Magus)
         target_layout.addWidget(target_label)
         target_layout.addWidget(self.target_id)
 
@@ -44,15 +44,15 @@ class FollowTargetMenu(BaseCommandMenu):
     def _update_ui(self, index):
         """Update UI based on follow type"""
         if index == 0:  # At Distance
-            self.target_id.min_value = 1
+            self.target_id.min_value = 0
             self.target_id.max_value = 6
             self.repeat.setVisible(False)
         elif index == 1:  # Follow Object
             self.target_id.min_value = 0
-            self.target_id.max_value = 0xFF
+            self.target_id.max_value = 0x7F
             self.repeat.setVisible(True)
         else:  # Follow PC
-            self.target_id.min_value = 1
+            self.target_id.min_value = 0
             self.target_id.max_value = 6
             self.repeat.setVisible(True)
 
@@ -62,9 +62,9 @@ class FollowTargetMenu(BaseCommandMenu):
 
         follow_type = self.follow_type.currentIndex()
         if follow_type in [0, 2]:  # PC modes
-            return 1 <= self.target_id.get_value() <= 6
+            return 0 <= self.target_id.get_value() <= 6
         else:  # Object mode
-            return 0 <= self.target_id.get_value() <= 0xFF
+            return 0 <= self.target_id.get_value() <= 0x7F
 
     def get_command(self) -> EventCommand:
         if not self.validate():
@@ -84,12 +84,12 @@ class FollowTargetMenu(BaseCommandMenu):
         if len(args) >= 1:
             if command == 0x8F:
                 self.follow_type.setCurrentIndex(0)  # At Distance
-                self.target_id.set_value(args[0])
+                self.target_id.set_value(args[0] // 2)
             elif command in [0x94, 0xB5]:  # Follow Object
                 self.follow_type.setCurrentIndex(1)
-                self.target_id.set_value(args[0])
+                self.target_id.set_value(args[0] // 2)
                 self.repeat.setChecked(command == 0xB5)
             elif command in [0x95, 0xB6]:  # Follow PC
                 self.follow_type.setCurrentIndex(2)
-                self.target_id.set_value(args[0])
+                self.target_id.set_value(args[0] // 2)
                 self.repeat.setChecked(command == 0xB6)

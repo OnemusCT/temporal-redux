@@ -122,6 +122,7 @@ class ColorMathMenu(BaseCommandMenu):
             hex_text = self.data_field.text().strip().replace(" ", "")
             data_bytes = bytes.fromhex(hex_text) if hex_text else b""
             cmd.arg_lens = [1, 1, 2, len(data_bytes)]
+            cmd.num_args = len(cmd.arg_lens)
             cmd.args = [
                 0x80 | unk,
                 (palette << 4) | start_color,
@@ -136,11 +137,11 @@ class ColorMathMenu(BaseCommandMenu):
         mode = args[0] & 0xF0
         if mode == 0x40:
             self.mode_combo.setCurrentIndex(0)
-            self.color_combo.setCurrentIndex(args[0] & 0xF)
+            self.color_combo.setCurrentIndex(args[0] & 0x7)
             self._fill_addsub(args)
         elif mode == 0x50:
             self.mode_combo.setCurrentIndex(1)
-            self.color_combo.setCurrentIndex(7 - (args[0] & 0xF))
+            self.color_combo.setCurrentIndex(7 - (args[0] & 0x7))
             self._fill_addsub(args)
         elif mode == 0x80:
             self.mode_combo.setCurrentIndex(2)
@@ -152,6 +153,8 @@ class ColorMathMenu(BaseCommandMenu):
                 data = args[3]
                 if isinstance(data, (bytes, bytearray)):
                     self.data_field.setText(data.hex().upper())
+                else:
+                    self.data_field.clear()
 
     def _fill_addsub(self, args: list):
         if len(args) >= 2:

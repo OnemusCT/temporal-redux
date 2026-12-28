@@ -92,6 +92,7 @@ from editorui.menus.CopyTilesMenu import CopyTilesMenu
 from editorui.menus.ScrollLayersMenu import ScrollLayersMenu
 from editorui.menus.ScrollLayers2FMenu import ScrollLayers2FMenu
 from editorui.menus.SoundMenu import SoundMenu
+from editorui.menus.Unknown2CMenu import Unknown2CMenu
 from editorui.menus.WaitForSilenceMenu import WaitForSilenceMenu
 
 menu_mapping = {
@@ -258,6 +259,6 @@ menu_mapping = {
     },
     EventCommandType.UNKNOWN: {
         EventCommandSubtype.COLOR_CRASH: UnassignedMenu(),
-        EventCommandSubtype.UNKNOWN: UnassignedMenu(),
+        EventCommandSubtype.UNKNOWN: Unknown2CMenu(),
     }
 }
