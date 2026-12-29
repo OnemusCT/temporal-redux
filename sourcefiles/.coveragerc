@@ -1,9 +1,10 @@
 [run]
 branch = True
 omit =
-    # omit cached files
+    # omit cached files and tests
     __pycache__/*
     .pytest_cache/*
+    tests/*
 
 [report]
 exclude_also =

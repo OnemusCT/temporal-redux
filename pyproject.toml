@@ -16,6 +16,11 @@ build = [
 
 [tool.pytest.ini_options]
 pythonpath = ["sourcefiles"]
+markers = [
+    "slow: slow full-ROM or full-PC-dataset regression tests",
+    "rom: tests requiring a local Chrono Trigger SNES ROM",
+    "pc_data: tests requiring a local Chrono Trigger PC data directory (TR_PC_DATA_DIR)",
+]
 
 [tool.black]
 line-length = 119

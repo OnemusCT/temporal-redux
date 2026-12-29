@@ -1,9 +1,7 @@
 """Tests for the event diff engine."""
 from __future__ import annotations
 
-from jetsoftime.ctevent import Event
 from jetsoftime.eventcommand import EventCommand, Platform
-from jetsoftime.byteops import to_little_endian
 from editorui.eventdiff import (
     compute_location_diff,
     compute_location_identical,
@@ -14,69 +12,7 @@ from editorui.eventdiff import (
     PC_ONLY_OPCODES,
     CROSS_PLATFORM_INCOMPATIBLE_OPCODES,
 )
-
-
-def _build_event(
-    num_objects: int,
-    functions: dict[tuple[int, int], list[EventCommand]],
-    platform: Platform = Platform.SNES,
-) -> Event:
-    """Build a minimal Event from a dict of (obj_id, func_id) -> [commands].
-
-    Each object has 16 function slots (pointers). Functions not in the dict
-    get a pointer to the same location as the next defined function (or end
-    of bytecode), which makes them appear empty.
-    """
-    # First, serialize all command bytecodes per (obj, func)
-    func_bytes: dict[tuple[int, int], bytearray] = {}
-    for key, cmds in functions.items():
-        data = bytearray()
-        for cmd in cmds:
-            data.extend(cmd.to_bytearray())
-        func_bytes[key] = data
-
-    # Pointer table size
-    ptr_table_size = num_objects * 32  # 16 pointers * 2 bytes each per object
-
-    # Lay out bytecode sequentially after the pointer table
-    bytecode = bytearray()
-    # Track the offset where each (obj, func) bytecode starts
-    func_offsets: dict[tuple[int, int], int] = {}
-
-    for obj_id in range(num_objects):
-        for func_id in range(16):
-            key = (obj_id, func_id)
-            if key in func_bytes:
-                func_offsets[key] = ptr_table_size + len(bytecode)
-                bytecode.extend(func_bytes[key])
-
-    # End offset (for empty function pointers)
-    end_offset = ptr_table_size + len(bytecode)
-
-    # Build pointer table
-    ptr_table = bytearray(ptr_table_size)
-    for obj_id in range(num_objects):
-        # Find the next defined function offset for empty slots
-        for func_id in range(16):
-            key = (obj_id, func_id)
-            if key in func_offsets:
-                offset = func_offsets[key]
-            else:
-                # Point to the next defined function or end
-                offset = end_offset
-                for fid in range(func_id, 16):
-                    if (obj_id, fid) in func_offsets:
-                        offset = func_offsets[(obj_id, fid)]
-                        break
-            ptr_pos = obj_id * 32 + func_id * 2
-            ptr_table[ptr_pos:ptr_pos + 2] = to_little_endian(offset, 2)
-
-    event = Event()
-    event.num_objects = num_objects
-    event.data = ptr_table + bytecode
-    event.platform = platform
-    event.strings = []
-    return event
+from tests.helpers import build_event_from_map as _build_event
 
 
 class TestCommandSignature:
@@ -198,9 +134,8 @@ class TestModifiedCommands:
 
         modified = [l for l in lines if l.status == DiffStatus.MODIFIED]
         assert len(modified) == 1
-        assert modified[0].left.command == 0x87  # script_speed opcode
-        assert modified[0].left.args == [5]
-        assert modified[0].right.args == [10]
+        assert modified[0].left == EventCommand.script_speed(5)
+        assert modified[0].right == EventCommand.script_speed(10)
 
     def test_different_opcodes_in_same_position(self):
         left_cmds = [EventCommand.script_speed(5), EventCommand.return_cmd()]
@@ -414,8 +349,9 @@ class TestCopyEligibilityOnDiffLines:
         assert textbox_lines[0].copy_left_to_right == CopyEligibility.BLOCKED_CROSS_PLATFORM
         assert textbox_lines[0].copy_right_to_left == CopyEligibility.BLOCKED_CROSS_PLATFORM
 
-        # Return command should be allowed
-        return_lines = [l for l in lines if l.left is not None and l.left.command == 0x00]
+        # Return command (0x00) should be allowed
+        return_opcode = EventCommand.return_cmd().command
+        return_lines = [l for l in lines if l.left is not None and l.left.command == return_opcode]
         assert len(return_lines) == 1
         assert return_lines[0].copy_left_to_right == CopyEligibility.ALLOWED
         assert return_lines[0].copy_right_to_left == CopyEligibility.ALLOWED
