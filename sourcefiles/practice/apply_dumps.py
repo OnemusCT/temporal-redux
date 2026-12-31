@@ -41,38 +41,19 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# gamebackend.py imports itself  via "sourcefiles.jetsoftime.x" rather
-# than "jetsoftime.x"
-# The rest of practice/ and editorui/ instead import gamebackend.py and jetsoftime/
-# unqualified, as if sourcefiles/ itself were a path root. Both styles
-# coexist in the app today (see TemporalRedux.spec's comment on it) and are
-# normally resolved for free by an IDE's source-root configuration. This
-# script is meant to run standalone, outside any IDE, so it sets both roots
-# up itself rather than silently depending on that.
-# I really want to fix the inconsistency, but not today.
-_SOURCEFILES_DIR = Path(__file__).resolve().parent.parent
-_REPO_ROOT_DIR = _SOURCEFILES_DIR.parent
-for _extra_sys_path_entry in (str(_REPO_ROOT_DIR), str(_SOURCEFILES_DIR)):
-    if _extra_sys_path_entry not in sys.path:
-        sys.path.insert(0, _extra_sys_path_entry)
+# Ensure sourcefiles/ is on sys.path so this script can be run standalone
+# from any working directory without installing the package.
+_SOURCEFILES_DIR = str(Path(__file__).resolve().parent.parent)
+if _SOURCEFILES_DIR not in sys.path:
+    sys.path.insert(0, _SOURCEFILES_DIR)
 
 from gamebackend import SnesBackend  # noqa: E402 -- must follow the sys.path setup above
 from jetsoftime.freespace import FreeSpaceError  # noqa: E402
-from sourcefiles.jetsoftime.freespace import FreeSpaceError as _AliasedFreeSpaceError  # noqa: E402
 from practice.dumpapply import ApplyResult, apply_location_dump  # noqa: E402
 from practice.dumpimport import LocationDump, load_dump_directory  # noqa: E402
 from practice.scanner import PracticeSaveState, scan_backend_for_save_states  # noqa: E402
 
 _PATCHED_OUTPUT_SUFFIX = ".patched"
-
-# gamebackend.py reaches the freespace module via the "sourcefiles.jetsoftime.*"
-# import path, while practice/ reaches it via "jetsoftime.*" (see the sys.path
-# note above). Python loads those as two unrelated modules, each defining its
-# own FreeSpaceError class, so an `except` naming only one silently fails to
-# catch the other (which is exactly what a write-space failure raises here)
-# The two names collapse to one class if only a single path was ever imported,
-# so listing both is safe either way.
-_FREE_SPACE_ERRORS = (FreeSpaceError, _AliasedFreeSpaceError)
 
 # Which save-state slot (practice-flag guard value) each dump filename
 # variant belongs to. The unsuffixed file is the room's normal entrance,
@@ -206,7 +187,7 @@ def apply_all(backend: SnesBackend, dumps: list[LocationDump]) -> BatchResult:
     # frees. See ScriptManager.write_scripts_to_rom().
     try:
         unplaced = backend.write_scripts(changed_location_ids)
-    except _FREE_SPACE_ERRORS as error:
+    except FreeSpaceError as error:
         batch.write_failures.extend(
             (location_id, str(error)) for location_id in changed_location_ids
         )

@@ -9,6 +9,7 @@ import numpy as np
 from .mapmanager import MapManager, LocationProperties, OverworldProperties, TileAssemblyLayer
 from .mapdata import LocationMap, OverworldMap, MapHeader
 
+from jetsoftime.ctdecompress import decompress
 
 # ---------------------------------------------------------------------------
 # Graphics buffer sizes
@@ -313,7 +314,7 @@ class PcMapManager(MapManager):
         data = bank_path.read_bytes()
         start = 0xFF40 + index * 3
         offset = int.from_bytes(data[start:start + 2], byteorder='little')
-        from sourcefiles.jetsoftime.ctdecompress import decompress
+
         return bytearray(decompress(data, offset)[0])
 
     @property

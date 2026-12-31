@@ -2,10 +2,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from sourcefiles.jetsoftime import ctevent
-from sourcefiles.jetsoftime.ctrom import CTRom
-from sourcefiles.jetsoftime.base import basepatch
-from sourcefiles.jetsoftime.eventcommand import Platform
+from jetsoftime import ctevent
+from jetsoftime.ctrom import CTRom
+from jetsoftime.base import basepatch
+from jetsoftime.eventcommand import Platform
 
 
 class GameBackend(ABC):
@@ -102,7 +102,7 @@ class SnesBackend(GameBackend):
         return False
 
     def modify_string(self, loc_id: int, string_idx: int, new_ascii: str) -> None:
-        from sourcefiles.jetsoftime.ctstrings import CTString
+        from jetsoftime.ctstrings import CTString
         event = self.get_script(loc_id)
         if not (0 <= string_idx < len(event.strings)):
             raise IndexError(f"String index {string_idx} out of range")

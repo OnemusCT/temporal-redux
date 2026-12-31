@@ -4,8 +4,8 @@ import shutil
 import struct
 from pathlib import Path
 
-from sourcefiles.jetsoftime import ctevent, ctstrings
-from sourcefiles.jetsoftime.eventcommand import Platform
+from jetsoftime import ctevent, ctstrings
+from jetsoftime.eventcommand import Platform
 from gamebackend import GameBackend
 from editorui.lookups import locations
 from pcgamedata import (

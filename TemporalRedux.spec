@@ -18,12 +18,7 @@ a = Analysis(
         # ctstrings.py loads huffman_table.pickle relative to its own
         # __file__ at import time; PyInstaller's static analysis can't see
         # this since it isn't an import statement, so it must be listed here.
-        # The codebase imports jetsoftime both as a top-level package
-        # ("jetsoftime.x") and as "sourcefiles.jetsoftime.x", which load as
-        # two distinct frozen modules at two different bundle paths, so the
-        # data has to be duplicated at both locations.
         (os.path.join(SOURCE_DIR, 'jetsoftime', 'pickles'), 'jetsoftime/pickles'),
-        (os.path.join(SOURCE_DIR, 'jetsoftime', 'pickles'), 'sourcefiles/jetsoftime/pickles'),
     ],
     hiddenimports=[],
     hookspath=[],
