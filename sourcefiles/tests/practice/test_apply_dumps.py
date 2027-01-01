@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from jetsoftime.ctevent import Event
+from eventast import EventScript
 from jetsoftime.eventcommand import EventCommand, Operation
 from jetsoftime.eventfunction import EventFunction
 
@@ -12,7 +12,7 @@ from practice.apply_dumps import (
 )
 from practice.dumpimport import LocationDump, MemoryDumpChunk
 from practice.scanner import PRACTICE_FLAG_ADDRESS, find_practice_save_states
-from tests.helpers import StubBackend, build_event
+from tests.helpers import StubBackend, build_script
 
 _STAT_ADDRESS = 0x7E2603
 
@@ -29,15 +29,15 @@ def _guard(value: int) -> EventCommand:
     return EventCommand.if_mem_op_value(PRACTICE_FLAG_ADDRESS, Operation.EQUALS, value, 1, 0)
 
 
-def _build_event(blocks: list[tuple[int, list[int]]]) -> Event:
-    """A one-object Event whose Startup holds one practice-flag-guarded
+def _build_event(blocks: list[tuple[int, list[int]]]) -> EventScript:
+    """A one-object EventScript whose Startup holds one practice-flag-guarded
     Mem Copy per (guard_value, bytes) entry."""
     startup = EventFunction()
     for guard_value, data_bytes in blocks:
         body = EventFunction().add(EventCommand.mem_copy(_STAT_ADDRESS, bytearray(data_bytes)))
         startup.add_if(_guard(guard_value), body)
     startup.add(EventCommand.return_cmd())
-    return build_event(startup)
+    return build_script(startup)
 
 
 def test_group_dumps_by_location_puts_the_base_file_first():

@@ -15,12 +15,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from jetsoftime.ctevent import Event
+from eventast import EventScript
 
 from practice.dumpimport import LocationDump
 from practice.scanner import (
-    PRACTICE_FLAG_ADDRESS, PracticeSaveState, mem_copy_data, mem_copy_data_offset,
-    mem_copy_destination,
+    PRACTICE_FLAG_ADDRESS, PracticeSaveState, mem_copy_data, mem_copy_destination,
 )
 
 
@@ -42,13 +41,13 @@ class ApplyResult:
 
 
 def apply_location_dump(
-        event: Event,
+        script: EventScript,
         save_state: PracticeSaveState,
         dump: LocationDump,
 ) -> ApplyResult:
-    """Overwrite `event`'s Mem Copy data in place wherever `dump` has a
-    byte for an address `save_state` already restores. Returns coverage
-    stats; call again after re-scanning if you need the post-write bytes."""
+    """Overwrite `save_state`'s live Mem Copy payloads in `script` wherever
+    `dump` has a byte for an address `save_state` already restores. Returns
+    coverage stats."""
     dump_bytes = _build_dump_byte_map(dump)
 
     result = ApplyResult(
@@ -58,10 +57,9 @@ def apply_location_dump(
         dump_byte_count=sum(len(chunk.data) for chunk in dump.chunks),
     )
 
-    for command_offset, command in save_state.mem_copies_in_order:
-        base_address = mem_copy_destination(command)
-        data = mem_copy_data(command)
-        data_start = mem_copy_data_offset(command_offset, command)
+    for command_node in save_state.mem_copies_in_order:
+        base_address = mem_copy_destination(command_node.command)
+        data = mem_copy_data(command_node.command)
         result.mem_copy_byte_count += len(data)
 
         for blob_offset in range(len(data)):
@@ -77,8 +75,11 @@ def apply_location_dump(
             result.matched_byte_count += 1
 
             if data[blob_offset] != new_byte:
-                event.data[data_start + blob_offset] = new_byte
+                data[blob_offset] = new_byte
                 result.changed_byte_count += 1
+
+    if result.changed:
+        script.mark_dirty()
 
     return result
 

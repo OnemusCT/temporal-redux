@@ -1,15 +1,30 @@
-from jetsoftime.ctevent import Event
+from pathlib import Path
+
+import pytest
+
+from eventast import (
+    ConditionalNode,
+    EventScript,
+    MidInstructionTarget,
+    RawConditionalNode,
+)
+from gamebackend import SnesBackend
 from jetsoftime.eventcommand import EventCommand, Operation
 from jetsoftime.eventfunction import EventFunction
 
 from practice.scanner import (
+    MalformedPracticeGuardError,
     PRACTICE_FLAG_ADDRESS,
     find_practice_save_states,
     find_practice_segments,
     is_unscannable_location,
     scan_backend_for_save_states,
 )
-from tests.helpers import StubBackend, build_event as _build_event
+from tests.helpers import StubBackend, build_script as _build_script
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+_PRACTICE_US_ROM = _REPO_ROOT / "Chrono Trigger Practice.smc"
+_PRACTICE_JP_ROM = _REPO_ROOT / "Chrono Trigger Practice (J).smc"
 
 
 def _practice_guard(jump_bytes: int = 0, value: int = 1) -> EventCommand:
@@ -33,11 +48,12 @@ def test_finds_single_segment_with_mem_copy():
     startup.add_if(_practice_guard(), body)
     startup.add(EventCommand.return_cmd())
 
-    segments = find_practice_segments(_build_event(startup))
+    segments = find_practice_segments(_build_script(startup))
 
     assert len(segments) == 1
+    assert isinstance(segments[0].guard_node, ConditionalNode)
     assert len(segments[0].mem_copies) == 1
-    _, command = segments[0].mem_copies[0]
+    command = segments[0].mem_copies[0].command
     assert command.command == EventCommand.mem_copy(0x7E0000, bytearray()).command  # 0x4E Mem Copy
     assert _mem_copy_dest(command) == 0x7E2603
     assert bytes(command.args[3]) == bytes([0x64, 0x00])  # args[3] = copied payload bytes
@@ -54,13 +70,13 @@ def test_finds_multiple_segments_in_execution_order():
     startup.add_if(_practice_guard(), second_body)
     startup.add(EventCommand.return_cmd())
 
-    segments = find_practice_segments(_build_event(startup))
+    segments = find_practice_segments(_build_script(startup))
 
     assert len(segments) == 2
     addresses = [
-        _mem_copy_dest(command)
+        _mem_copy_dest(node.command)
         for segment in segments
-        for _, command in segment.mem_copies
+        for node in segment.mem_copies
     ]
     assert addresses == [0x7E2600, 0x7F0050]
 
@@ -71,7 +87,7 @@ def test_ignores_guard_on_different_address():
     startup.add_if(_other_guard(), body)
     startup.add(EventCommand.return_cmd())
 
-    assert find_practice_segments(_build_event(startup)) == []
+    assert find_practice_segments(_build_script(startup)) == []
 
 
 def test_ignores_practice_guard_with_no_mem_copy():
@@ -80,11 +96,11 @@ def test_ignores_practice_guard_with_no_mem_copy():
     startup.add_if(_practice_guard(), body)
     startup.add(EventCommand.return_cmd())
 
-    assert find_practice_segments(_build_event(startup)) == []
+    assert find_practice_segments(_build_script(startup)) == []
 
 
-def test_empty_event_has_no_segments():
-    assert find_practice_segments(Event()) == []
+def test_empty_script_has_no_segments():
+    assert find_practice_segments(EventScript()) == []
 
 
 def test_separates_save_states_by_guard_value():
@@ -99,11 +115,11 @@ def test_separates_save_states_by_guard_value():
     startup.add_if(_practice_guard(value=2), second_body)
     startup.add(EventCommand.return_cmd())
 
-    save_states = find_practice_save_states(_build_event(startup), 0x070, "Truce Canyon")
+    save_states = find_practice_save_states(_build_script(startup), 0x070, "Truce Canyon")
 
     assert [state.guard_value for state in save_states] == [1, 2]
     assert [state.key for state in save_states] == [(0x070, 1), (0x070, 2)]
-    values = [bytes(command.args[3]) for state in save_states for _, command in state.mem_copies_in_order]
+    values = [bytes(node.command.args[3]) for state in save_states for node in state.mem_copies_in_order]
     assert values == [bytes([0xAA]), bytes([0xBB])]
 
 
@@ -116,7 +132,7 @@ def test_ignores_guard_on_value_zero():
     startup.add_if(_practice_guard(value=0), body)
     startup.add(EventCommand.return_cmd())
 
-    assert find_practice_segments(_build_event(startup)) == []
+    assert find_practice_segments(_build_script(startup)) == []
 
 
 def test_finds_segments_outside_object_zero_startup():
@@ -132,14 +148,91 @@ def test_finds_segments_outside_object_zero_startup():
     other_function.add(EventCommand.return_cmd())
 
     # Two objects: Object 0 holds the plain startup; Object 1 holds the guarded block.
-    event = _build_event([{0: plain_startup}, {0: other_function}])
+    script = _build_script([{0: plain_startup}, {0: other_function}])
 
-    segments = find_practice_segments(event)
+    segments = find_practice_segments(script)
 
     assert len(segments) == 1
     assert segments[0].guard_value == 2
-    _, command = segments[0].mem_copies[0]
-    assert bytes(command.args[3]) == bytes([0x77])
+    assert bytes(segments[0].mem_copies[0].command.args[3]) == bytes([0x77])
+
+
+def test_finds_nested_practice_guard_inside_outer_conditional():
+    """A practice guard nested inside another conditional must still be discovered."""
+    script = EventScript()
+    script.append_object([])
+    f0 = script.get_owned_function(0, 0)
+
+    mc_node = script.make_statement(EventCommand.mem_copy(0x7E2603, bytearray([0x55])))
+    inner_guard = ConditionalNode(script.allocate_node_id(), _practice_guard(value=1), [mc_node])
+    outer_cond = ConditionalNode(script.allocate_node_id(), _other_guard(), [inner_guard])
+    script.insert_statements(f0, 0, [outer_cond, script.make_statement(EventCommand.return_cmd())])
+
+    segments = find_practice_segments(script)
+
+    assert len(segments) == 1
+    assert segments[0].guard_node is inner_guard
+    assert segments[0].mem_copies == [mc_node]
+
+
+def test_misaligned_practice_guard_raises_error():
+    """A misaligned practice guard (parsed as RawConditionalNode) must be
+    treated as an error, bailing out of the whole location even when earlier
+    segments in the same script were valid."""
+    script = EventScript()
+    script.append_object([])
+    f0 = script.get_owned_function(0, 0)
+
+    valid_mc = script.make_statement(EventCommand.mem_copy(0x7E2603, bytearray([0x11])))
+    valid_guard = ConditionalNode(script.allocate_node_id(), _practice_guard(value=1), [valid_mc])
+    mc_bad = script.make_statement(EventCommand.mem_copy(0x7F0050, bytearray(range(20))))
+    raw_guard = RawConditionalNode(
+        node_id=script.allocate_node_id(),
+        condition=_practice_guard(value=1),
+        target=MidInstructionTarget(mc_bad.node_id, 14),
+    )
+    script.insert_statements(
+        f0, 0, [valid_guard, raw_guard, mc_bad, script.make_statement(EventCommand.return_cmd())]
+    )
+
+    with pytest.raises(MalformedPracticeGuardError):
+        find_practice_segments(script)
+
+
+def test_scan_backend_bails_out_of_location_with_misaligned_practice_guard():
+    """When scanning a backend, a location with a misaligned practice guard
+    warns and is skipped entirely without disrupting other valid locations."""
+    bad_script = EventScript()
+    bad_script.append_object([])
+    bad_f0 = bad_script.get_owned_function(0, 0)
+    valid_mc = bad_script.make_statement(EventCommand.mem_copy(0x7E2603, bytearray([0x11])))
+    valid_guard = ConditionalNode(bad_script.allocate_node_id(), _practice_guard(value=1), [valid_mc])
+    mc_bad = bad_script.make_statement(EventCommand.mem_copy(0x7F0050, bytearray(range(20))))
+    raw_guard = RawConditionalNode(
+        node_id=bad_script.allocate_node_id(),
+        condition=_practice_guard(value=1),
+        target=MidInstructionTarget(mc_bad.node_id, 14),
+    )
+    bad_script.insert_statements(
+        bad_f0, 0, [valid_guard, raw_guard, mc_bad, bad_script.make_statement(EventCommand.return_cmd())]
+    )
+
+    good_body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x64])))
+    good_startup = EventFunction()
+    good_startup.add_if(_practice_guard(), good_body)
+    good_startup.add(EventCommand.return_cmd())
+    good_script = _build_script(good_startup)
+
+    backend = StubBackend(
+        {0: bad_script, 1: good_script},
+        locations=[(0, "Corrupt Room"), (1, "Good Room")],
+    )
+
+    with pytest.warns(UserWarning, match="Skipping location 0x000"):
+        save_states = scan_backend_for_save_states(backend)
+
+    assert set(save_states) == {(1, 1)}
+    assert save_states[(1, 1)].location_name == "Good Room"
 
 
 def test_is_unscannable_location():
@@ -156,11 +249,11 @@ def test_scan_backend_skips_unscannable_locations_and_collects_hits():
     startup = EventFunction()
     startup.add_if(_practice_guard(), body)
     startup.add(EventCommand.return_cmd())
-    practice_event = _build_event(startup)
+    practice_script = _build_script(startup)
 
     plain_startup = EventFunction()
     plain_startup.add(EventCommand.return_cmd())
-    plain_event = _build_event(plain_startup)
+    plain_script = _build_script(plain_startup)
 
     class _BadPacketBackend(StubBackend):
         def get_script(self, location_id):
@@ -171,7 +264,7 @@ def test_scan_backend_skips_unscannable_locations_and_collects_hits():
             return super().get_script(location_id)
 
     backend = _BadPacketBackend(
-        {0: practice_event, 1: plain_event},
+        {0: practice_script, 1: plain_script},
         locations=[(0, "Practice Room"), (1, "Plain Room"), (2, "(Bad Event Data Packet)")],
     )
 
@@ -180,3 +273,26 @@ def test_scan_backend_skips_unscannable_locations_and_collects_hits():
     assert set(save_states) == {(0, 1)}
     assert save_states[(0, 1)].location_name == "Practice Room"
     assert len(save_states[(0, 1)].segments) == 1
+
+
+@pytest.mark.rom
+@pytest.mark.parametrize(
+    "rom_path,expected_segments",
+    [
+        (_PRACTICE_US_ROM, 2301),
+        (_PRACTICE_JP_ROM, 1305),
+    ],
+    ids=["practice_us", "practice_jp"],
+)
+def test_scan_practice_roms_finds_all_segments_via_ast(rom_path: Path, expected_segments: int):
+    """End-to-end scan through SnesBackend + EventScript AST must match every
+    segment count observed on the workspace Practice ROMs."""
+    if not rom_path.exists():
+        pytest.skip(f"Practice ROM not found: {rom_path}")
+    backend = SnesBackend.from_path(rom_path)
+    save_states = scan_backend_for_save_states(backend)
+    total_segments = sum(len(s.segments) for s in save_states.values())
+    assert total_segments == expected_segments
+    assert (0x013, 1) in save_states
+    assert len(save_states[(0x013, 1)].segments) == 9
+    assert all(isinstance(seg.guard_node, ConditionalNode) for seg in save_states[(0x013, 1)].segments)

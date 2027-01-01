@@ -1,7 +1,5 @@
 import pytest
 
-from jetsoftime.eventcommand import get_command
-
 from practice.fields import (
     BitFieldOption,
     FieldKind,
@@ -12,14 +10,14 @@ from practice.fields import (
 from practice.memorymap import MemoryFieldDef, build_address_index
 from practice.scanner import PRACTICE_FLAG_ADDRESS
 from tests.helpers import (
-    build_mem_copy_event as _build_mem_copy_event,
-    build_two_mem_copy_event as _build_two_mem_copy_event,
+    build_mem_copy_script as _build_mem_copy_script,
+    build_two_mem_copy_script as _build_two_mem_copy_script,
     make_save_state as _make_save_state,
 )
 
 
-def _make_save_state_two(event, first_offset: int, second_offset: int):
-    return _make_save_state(event, first_offset, second_offset)
+def _make_save_state_two(first_node, second_node):
+    return _make_save_state(first_node, second_node)
 
 
 def resolve_fields(save_state, address_index):
@@ -45,8 +43,8 @@ def test_bit_field_option_single_bit_and_shift_round_trip():
 
 
 def test_resolves_numeric_field():
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP"),
     ])
@@ -62,8 +60,8 @@ def test_resolves_numeric_field():
 
 
 def test_resolves_bitmask_field():
-    event, command_offset = _build_mem_copy_event(0x7E00F2, [0x81])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E00F2, [0x81])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E00F2, 1, 0x01, "Start button"),
         MemoryFieldDef(0x7E00F2, 1, 0x80, "A button"),
@@ -81,8 +79,8 @@ def test_resolves_bitmask_field():
 
 
 def test_falls_back_to_raw_for_undocumented_bytes():
-    event, command_offset = _build_mem_copy_event(0x7E9999, [0x01, 0x02])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E9999, [0x01, 0x02])
+    save_state = _make_save_state(mc_node)
 
     resolved_fields = resolve_fields(save_state, {})
 
@@ -94,8 +92,8 @@ def test_falls_back_to_raw_for_undocumented_bytes():
 
 def test_falls_back_to_raw_when_documented_field_does_not_fit():
     # Documented as 2 bytes, but this Mem Copy only writes 1 -- must not overrun.
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP"),
     ])
@@ -107,8 +105,8 @@ def test_falls_back_to_raw_when_documented_field_does_not_fit():
 
 
 def test_disabled_numeric_field_is_hidden_not_shown_as_raw():
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP", disabled=True),
     ])
@@ -119,8 +117,8 @@ def test_disabled_numeric_field_is_hidden_not_shown_as_raw():
 
 
 def test_disabled_numeric_field_is_findable_for_restoration():
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP", disabled=True),
     ])
@@ -139,8 +137,8 @@ def test_practice_guard_flag_is_hidden_even_with_no_definition_row():
     location's own state-restore block is gated on it. The editor has to agree:
     the byte is resolved as DISABLED whatever the definition rows say, so it is
     never offered as an editable row and is restored verbatim by Apply."""
-    event, command_offset = _build_mem_copy_event(PRACTICE_FLAG_ADDRESS - 1, [0x11, 0x22, 0x33])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(PRACTICE_FLAG_ADDRESS - 1, [0x11, 0x22, 0x33])
+    save_state = _make_save_state(mc_node)
 
     resolved_fields, disabled_fields = resolve_displayable_and_disabled_fields(save_state, {})
 
@@ -152,8 +150,8 @@ def test_practice_guard_flag_is_hidden_even_with_no_definition_row():
 def test_practice_guard_flag_is_hidden_even_inside_a_documented_span():
     """The guard flag sits inside the 0x4F-byte treasure-flag row, so the
     definition table alone would leave it editable."""
-    event, command_offset = _build_mem_copy_event(PRACTICE_FLAG_ADDRESS - 1, [0x11, 0x22, 0x33])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(PRACTICE_FLAG_ADDRESS - 1, [0x11, 0x22, 0x33])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7F0001, 0x4F, 0xFF, "Treasure chest status flags"),
     ])
@@ -169,8 +167,8 @@ def test_guard_flag_breaks_a_raw_run_so_a_merge_cannot_span_it():
     """merge_consecutive_raw_fields() joins adjacent RAW bytes into one
     editable hex row. The guard flag must not end up inside such a run, or it
     would be writable through the merged row's bytes."""
-    event, command_offset = _build_mem_copy_event(PRACTICE_FLAG_ADDRESS - 1, [0x11, 0x22, 0x33])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(PRACTICE_FLAG_ADDRESS - 1, [0x11, 0x22, 0x33])
+    save_state = _make_save_state(mc_node)
 
     resolved_fields, _disabled = resolve_displayable_and_disabled_fields(save_state, {})
     merged = merge_consecutive_raw_fields(resolved_fields)
@@ -182,8 +180,8 @@ def test_guard_flag_breaks_a_raw_run_so_a_merge_cannot_span_it():
 
 
 def test_disabled_bitmask_byte_is_hidden_not_shown_as_raw():
-    event, command_offset = _build_mem_copy_event(0x7E00F2, [0x81])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E00F2, [0x81])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E00F2, 1, 0x01, "Start button", disabled=True),
         MemoryFieldDef(0x7E00F2, 1, 0x80, "A button", disabled=True),
@@ -204,8 +202,8 @@ def test_mixed_enabled_and_disabled_bits_only_shows_the_enabled_one():
     and the disabled bit's value is preserved because it's simply never
     listed as an option to clear/set -- not because of the separate
     find_disabled_fields() restoration path, which must not double-handle it."""
-    event, command_offset = _build_mem_copy_event(0x7E00F2, [0x81])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E00F2, [0x81])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E00F2, 1, 0x01, "Start button", disabled=True),
         MemoryFieldDef(0x7E00F2, 1, 0x80, "A button"),
@@ -224,8 +222,8 @@ def test_enabled_field_that_does_not_fit_is_raw_not_disabled():
     """A documented-but-enabled field that doesn't fit in the remaining
     bytes must still fall back to the ordinary RAW path (pre-existing
     behavior), not get miscategorized as disabled."""
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP"),
     ])
@@ -241,24 +239,23 @@ def test_enabled_field_that_does_not_fit_is_raw_not_disabled():
 def test_apply_field_value_can_restore_a_disabled_field():
     """Mechanically exercises the exact call the window's Apply safety net
     makes: writing a disabled field's own current_bytes back over itself."""
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP", disabled=True),
     ])
     disabled_field = find_disabled_fields(save_state, address_index)[0]
 
-    apply_field_value(event, disabled_field, disabled_field.current_bytes)
+    apply_field_value(script, disabled_field, disabled_field.current_bytes)
 
-    updated_command = get_command(event.data, command_offset, event.platform)
-    assert bytes(updated_command.args[3]) == bytes([0x64, 0x00])
+    assert bytes(mc_node.command.args[3]) == bytes([0x64, 0x00])
 
 
 def test_falls_back_to_raw_for_oversized_documented_field():
     # Some documented "whole value" rows span thousands of bytes (tile/palette
     # arrays) -- those must never be treated as an editable integer.
-    event, command_offset = _build_mem_copy_event(0x7E3000, [0x01, 0x02, 0x03])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E3000, [0x01, 0x02, 0x03])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E3000, 0x40, 0xFF, "Layer 1 Tile"),
     ])
@@ -272,8 +269,8 @@ def test_curated_group_wins_over_undocumented_bytes():
     """Bytes with no documented row still land in a curated group if their
     address falls inside one (e.g. undocumented bytes inside Crono's block),
     rather than falling all the way through to "Unknown"."""
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
 
     resolved_fields = resolve_fields(save_state, {})  # no doc rows at all
 
@@ -284,8 +281,8 @@ def test_curated_group_wins_over_undocumented_bytes():
 def test_defined_field_outside_any_curated_range_is_unknown():
     """Having a definition does not by itself put a field in a group --
     grouping is decided by address alone (see grouping.py)."""
-    event, command_offset = _build_mem_copy_event(0x7E00F2, [0x81])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E00F2, [0x81])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E00F2, 1, 0x01, "Start button"),
         MemoryFieldDef(0x7E00F2, 1, 0x80, "A button"),
@@ -298,8 +295,8 @@ def test_defined_field_outside_any_curated_range_is_unknown():
 
 
 def test_undocumented_field_outside_any_curated_range_is_unknown():
-    event, command_offset = _build_mem_copy_event(0x7E9999, [0x01])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E9999, [0x01])
+    save_state = _make_save_state(mc_node)
 
     resolved_field = resolve_fields(save_state, {})[0]
 
@@ -310,11 +307,11 @@ def test_resolve_fields_orders_by_group_then_address_not_execution_order():
     """Two Mem Copies executed in an order that would put Marle before Crono
     on screen if fields.py just returned Mem-Copy execution order.  The
     curated group order (Crono before Marle, see grouping.py) must win."""
-    event, crono_offset, marle_offset = _build_two_mem_copy_event(
+    script, marle_node, crono_node = _build_two_mem_copy_script(
         0x7E2650, [0xAA],  # Marle's block, written first
         0x7E2603, [0x64, 0x00],  # Crono's HP, written second
     )
-    save_state = _make_save_state_two(event, crono_offset, marle_offset)
+    save_state = _make_save_state_two(marle_node, crono_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP"),
     ])
@@ -326,38 +323,37 @@ def test_resolve_fields_orders_by_group_then_address_not_execution_order():
 
 
 def test_apply_field_value_round_trips():
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP"),
     ])
     resolved_field = resolve_fields(save_state, address_index)[0]
 
-    apply_field_value(event, resolved_field, bytes([0xE8, 0x03]))  # 1000
+    apply_field_value(script, resolved_field, bytes([0xE8, 0x03]))  # 1000
 
-    updated_command = get_command(event.data, command_offset, event.platform)
-    assert bytes(updated_command.args[3]) == bytes([0xE8, 0x03])
+    assert bytes(mc_node.command.args[3]) == bytes([0xE8, 0x03])
 
 
 def test_apply_field_value_rejects_wrong_length():
-    event, command_offset = _build_mem_copy_event(0x7E2603, [0x64, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP"),
     ])
     resolved_field = resolve_fields(save_state, address_index)[0]
 
     with pytest.raises(ValueError):
-        apply_field_value(event, resolved_field, bytes([0x01]))
+        apply_field_value(script, resolved_field, bytes([0x01]))
 
 
 def test_resolves_inventory_pair_when_both_present():
     item_bytes = [0x02, 0x00, 0x00, 0x00]
     quantity_bytes = [0x00, 0x00, 0x00, 0x00]
-    event, items_offset, quantities_offset = _build_two_mem_copy_event(
+    script, items_node, quantities_node = _build_two_mem_copy_script(
         0x7E2400, item_bytes, 0x7E2500, quantity_bytes,
     )
-    save_state = _make_save_state_two(event, items_offset, quantities_offset)
+    save_state = _make_save_state_two(items_node, quantities_node)
 
     resolved_fields = resolve_fields(save_state, {})
 
@@ -377,10 +373,10 @@ def test_resolves_inventory_pair_when_both_present():
 def test_inventory_pair_detected_regardless_of_execution_order():
     """The quantities Mem Copy executes first in this event -- detection must
     not assume items always comes first."""
-    event, quantities_offset, items_offset = _build_two_mem_copy_event(
+    script, quantities_node, items_node = _build_two_mem_copy_script(
         0x7E2500, [0x0C], 0x7E2400, [0x02],
     )
-    save_state = _make_save_state_two(event, quantities_offset, items_offset)
+    save_state = _make_save_state_two(quantities_node, items_node)
 
     resolved_fields = resolve_fields(save_state, {})
 
@@ -393,8 +389,8 @@ def test_falls_back_to_generic_resolution_when_only_items_present():
     items span must not be special-cased -- it falls through to the ordinary
     per-byte RAW/NUMERIC/BITMASK path exactly as before this field kind
     existed."""
-    event, command_offset = _build_mem_copy_event(0x7E2400, [0x02, 0x00])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2400, [0x02, 0x00])
+    save_state = _make_save_state(mc_node)
 
     resolved_fields = resolve_fields(save_state, {})
 
@@ -406,8 +402,8 @@ def test_apply_field_value_on_second_field_in_a_multi_field_copy():
     """Exercises a nonzero blob_offset: the field being written isn't first
     in the Mem Copy's data, which is the easiest place to get an off-by-N
     error in the write-back math."""
-    event, command_offset = _build_mem_copy_event(0x7E2980, [0x00, 0x02, 0x84])
-    save_state = _make_save_state(event, command_offset)
+    script, mc_node = _build_mem_copy_script(0x7E2980, [0x00, 0x02, 0x84])
+    save_state = _make_save_state(mc_node)
     address_index = build_address_index([
         MemoryFieldDef(0x7E2980, 1, 0xFF, "PC1"),
         MemoryFieldDef(0x7E2981, 1, 0xFF, "PC2"),
@@ -416,7 +412,6 @@ def test_apply_field_value_on_second_field_in_a_multi_field_copy():
     resolved_fields = resolve_fields(save_state, address_index)
     pc2_field = next(f for f in resolved_fields if f.label == "PC2")
 
-    apply_field_value(event, pc2_field, bytes([0x05]))
+    apply_field_value(script, pc2_field, bytes([0x05]))
 
-    updated_command = get_command(event.data, command_offset, event.platform)
-    assert bytes(updated_command.args[3]) == bytes([0x00, 0x05, 0x84])
+    assert bytes(mc_node.command.args[3]) == bytes([0x00, 0x05, 0x84])

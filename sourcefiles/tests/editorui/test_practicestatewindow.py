@@ -9,16 +9,16 @@ from editorui.activitylog import ActivityLog
 from editorui.inventoryeditor import InventoryEditorWidget
 from editorui.practicestatewindow import PracticeSaveStateWindow
 from editorui.unsavedchanges import UnsavedChangesChoice
+from eventast import CommandNode, EventScript, NodeId
 from jetsoftime.ctenums import ItemID
-from jetsoftime.ctevent import Event
-from jetsoftime.eventcommand import get_command
+from jetsoftime.eventcommand import EventCommand
 from practice.fields import BitFieldOption, FieldKind, ResolvedField
 from practice.memorymap import MemoryFieldDef, build_address_index
 from practice.scanner import PracticeSaveState
 from tests.helpers import (
     StubBackend,
-    build_mem_copy_event,
-    build_two_mem_copy_event,
+    build_mem_copy_script,
+    build_two_mem_copy_script,
     make_save_state,
 )
 
@@ -31,10 +31,11 @@ def window(qtbot):
 
 
 def _bitmask_field(current_value: int, bit_options: list[BitFieldOption]) -> ResolvedField:
+    dummy_node = CommandNode(NodeId(0), EventCommand.mem_copy(0x7E0000, bytearray([current_value])))
     return ResolvedField(
         address=0x7E0000, length=1, kind=FieldKind.BITMASK,
         label="Test Bitmask", current_bytes=bytes([current_value]),
-        command_offset=0, blob_offset=0, bit_options=bit_options,
+        command_node=dummy_node, blob_offset=0, bit_options=bit_options,
     )
 
 
@@ -95,39 +96,36 @@ def test_add_bitmask_rows_adds_one_row_per_bit_with_its_own_description(window):
 
 
 def test_apply_restores_disabled_field_bytes_even_if_they_were_changed(window):
-    event, command_offset = build_mem_copy_event(0x7E2603, [0x64, 0x00])
+    script, mc_node = build_mem_copy_script(0x7E2603, [0x64, 0x00])
     disabled_field = ResolvedField(
         address=0x7E2603, length=2, kind=FieldKind.DISABLED,
         label="Crono current HP", current_bytes=bytes([0x64, 0x00]),
-        command_offset=command_offset, blob_offset=0,
+        command_node=mc_node, blob_offset=0,
     )
 
-    window._backend = StubBackend({0: event}, locations=[(0, "Test Room")])
+    window._backend = StubBackend({0: script}, locations=[(0, "Test Room")])
     window._save_states = {(0, 1): PracticeSaveState(location_id=0, location_name="Test Room", segments=[], guard_value=1)}
     window._current_key = (0, 1)
     window._current_fields = []
     window._current_disabled_fields = [disabled_field]
     window._field_widgets = []
 
-    updated_command = get_command(event.data, command_offset, event.platform)
-    data_start = command_offset + len(updated_command) - len(updated_command.args[-1])
-    event.data[data_start:data_start + 2] = bytes([0xFF, 0xFF])
+    script.patch_mem_copy_bytes(mc_node.node_id, 0, bytes([0xFF, 0xFF]))
 
     window._on_save()
 
-    restored_command = get_command(event.data, command_offset, event.platform)
-    assert bytes(restored_command.args[3]) == bytes([0x64, 0x00])
+    assert bytes(mc_node.command.args[3]) == bytes([0x64, 0x00])
 
 
-def _show_inventory_location(window, item_bytes: list[int], quantity_bytes: list[int]) -> tuple[Event, StubBackend]:
-    event, items_offset, quantities_offset = build_two_mem_copy_event(
+def _show_inventory_location(window, item_bytes: list[int], quantity_bytes: list[int]) -> tuple[EventScript, StubBackend]:
+    script, items_node, quantities_node = build_two_mem_copy_script(
         0x7E2400, item_bytes, 0x7E2500, quantity_bytes,
     )
-    backend = StubBackend({0: event}, locations=[(0, "Test Room")])
+    backend = StubBackend({0: script}, locations=[(0, "Test Room")])
     window._backend = backend
-    window._save_states = {(0, 1): make_save_state(event, items_offset, quantities_offset)}
+    window._save_states = {(0, 1): make_save_state(items_node, quantities_node)}
     window._show_location((0, 1))
-    return event, backend
+    return script, backend
 
 
 def test_inventory_group_renders_one_combined_widget_for_both_fields(window):
@@ -152,7 +150,7 @@ def test_save_writes_back_inventory_edits_and_commits_to_rom(window):
     item_bytes = [ItemID.IRON_BLADE, ItemID.TONIC] + [0x00] * 6
     quantity_bytes = [0x00, 0x0C] + [0x00] * 6
 
-    event, backend = _show_inventory_location(window, item_bytes, quantity_bytes)
+    script, backend = _show_inventory_location(window, item_bytes, quantity_bytes)
     inventory_widget = next(
         w for f, w in window._field_widgets if f.kind == FieldKind.INVENTORY_ITEMS
     )
@@ -160,9 +158,9 @@ def test_save_writes_back_inventory_edits_and_commits_to_rom(window):
     inventory_widget.remove_slot(0)
     window._on_save()
 
-    start = event.get_function_start(0, 0)
-    items_command = get_command(event.data, start, event.platform)
-    quantities_command = get_command(event.data, start + len(items_command), event.platform)
+    body = script.get_owned_function(0, 0).body
+    items_command = body[0].command
+    quantities_command = body[1].command
     # Mem Copy args[3] is the raw copied payload byte sequence
     assert bytes(items_command.args[3])[0] == ItemID.TONIC
     assert bytes(items_command.args[3])[1] == ItemID.NONE
@@ -202,11 +200,11 @@ def test_save_with_no_changes_does_not_write_script_or_save_to_file(window):
 
 
 def test_disabled_fields_never_appear_in_field_widgets(window):
-    event, command_offset = build_mem_copy_event(0x7E2603, [0x64, 0x00])
+    script, mc_node = build_mem_copy_script(0x7E2603, [0x64, 0x00])
     window._address_index = build_address_index([
         MemoryFieldDef(0x7E2603, 2, 0xFF, "Crono current HP", disabled=True),
     ])
-    window._save_states = {(0, 1): make_save_state(event, command_offset)}
+    window._save_states = {(0, 1): make_save_state(mc_node)}
     window._show_location((0, 1))
 
     assert window._field_widgets == []
@@ -219,17 +217,17 @@ def _setup_two_locations(window) -> StubBackend:
         MemoryFieldDef(0x7E2603, 1, 0xFF, "Location A Value"),
         MemoryFieldDef(0x7E2604, 1, 0xFF, "Location B Value"),
     ])
-    event_a, offset_a = build_mem_copy_event(0x7E2603, [0x05])
-    event_b, offset_b = build_mem_copy_event(0x7E2604, [0x09])
+    script_a, node_a = build_mem_copy_script(0x7E2603, [0x05])
+    script_b, node_b = build_mem_copy_script(0x7E2604, [0x09])
 
     backend = StubBackend(
-        {0: event_a, 1: event_b},
+        {0: script_a, 1: script_b},
         locations=[(0, "Location A"), (1, "Location B")],
     )
     window._backend = backend
     window._save_states = {
-        (0, 1): make_save_state(event_a, offset_a, location_id=0, location_name="Location A"),
-        (1, 1): make_save_state(event_b, offset_b, location_id=1, location_name="Location B"),
+        (0, 1): make_save_state(node_a, location_id=0, location_name="Location A"),
+        (1, 1): make_save_state(node_b, location_id=1, location_name="Location B"),
     }
     window._populate_location_list()
     return backend
@@ -279,6 +277,6 @@ def test_switching_location_with_pending_edits_handles_choice(
     assert backend.saved_paths == ([window._file_path] if expected_written else [])
     if choice == UnsavedChangesChoice.CANCEL:
         assert window._location_list.currentItem() is window._location_list.item(0)
-    event_a = backend._events[0]
-    cmd = get_command(event_a.data, event_a.get_function_start(0, 0), event_a.platform)
+    script_a = backend._events[0]
+    cmd = script_a.get_owned_function(0, 0).body[0].command
     assert bytes(cmd.args[3]) == bytes([expected_byte])

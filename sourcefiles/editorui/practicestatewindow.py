@@ -23,7 +23,7 @@ from practice.fields import (
 )
 from practice.memorymap import build_address_index
 from practice.scanner import (
-    PracticeSaveState, SaveStateKey, refresh_save_state, scan_backend_for_save_states,
+    PracticeSaveState, SaveStateKey, scan_backend_for_save_states,
 )
 
 if TYPE_CHECKING:
@@ -401,21 +401,16 @@ class PracticeSaveStateWindow(QMainWindow):
             self._backend.save_to_file(self._file_path)
             self._activity_log.log_save_state_edit(location_id, change_log_entries)
             self._activity_log.log_file_save(str(self._file_path))
-            self._rescan_current_location()
 
         # Refresh so the next Save diffs against the values just written.
+        # Save-state segments hold direct references to live AST CommandNodes,
+        # so no separate rescan/refresh step is needed.
         self._show_location(self._current_key)
 
         if changes:
             self._status_label.setText(f"Saved {len(changes)} change(s) to {self._file_path.name}.")
         else:
             self._status_label.setText("No changes to save.")
-
-    def _rescan_current_location(self) -> None:
-        """Refresh the Mem Copy EventCommand objects cached in
-        _save_states[_current_key] from the just-edited event.data."""
-        event = self._backend.get_script(self._current_key[0])
-        refresh_save_state(event, self._save_states[self._current_key])
 
     def _read_widget_value(self, resolved_field: ResolvedField, widget: QWidget) -> Optional[bytes]:
         if resolved_field.kind == FieldKind.BITMASK:

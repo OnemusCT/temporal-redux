@@ -30,16 +30,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
+from eventast import CommandNode, EventScript, NodeId
 from jetsoftime.byteops import get_minimal_shift
-from jetsoftime.ctevent import Event
-from jetsoftime.eventcommand import EventCommand, get_command
 
 from practice import grouping
 from practice.inventory import ITEMS_BASE_ADDRESS, QUANTITIES_BASE_ADDRESS
 from practice.memorymap import MemoryFieldDef
 from practice.scanner import (
-    PRACTICE_FLAG_ADDRESS, PracticeSaveState, mem_copy_data, mem_copy_data_offset,
-    mem_copy_destination,
+    PRACTICE_FLAG_ADDRESS, PracticeSaveState, mem_copy_data, mem_copy_destination,
 )
 
 
@@ -92,14 +90,14 @@ class BitFieldOption:
 
 @dataclass
 class ResolvedField:
-    """One user-editable value, located back to its owning Mem Copy command."""
+    """One user-editable value, located back to its owning Mem Copy AST node."""
     address: int
     length: int
     kind: FieldKind
     label: str
     current_bytes: bytes
-    command_offset: int  # absolute offset of the owning Mem Copy command in event.data
-    blob_offset: int     # offset of this field's bytes within that command's data blob
+    command_node: CommandNode  # live Mem Copy CommandNode in the owning EventScript
+    blob_offset: int           # offset of this field's bytes within that command's data blob
     group: str = grouping.UNKNOWN_GROUP
     bit_options: list[BitFieldOption] = field(default_factory=list)
 
@@ -132,62 +130,61 @@ def _resolve_all_fields(
 ) -> list[ResolvedField]:
     # Bound once: mem_copies_in_order rebuilds a flattened list on every access.
     mem_copies = save_state.mem_copies_in_order
-    inventory_kind_by_offset = _find_inventory_command_offsets(mem_copies)
+    inventory_kind_by_node = _find_inventory_command_nodes(mem_copies)
 
     resolved_fields: list[ResolvedField] = []
-    for command_offset, command in mem_copies:
-        inventory_kind = inventory_kind_by_offset.get(command_offset)
+    for command_node in mem_copies:
+        inventory_kind = inventory_kind_by_node.get(command_node.node_id)
         if inventory_kind is not None:
-            resolved_fields.append(_resolve_inventory_command(command_offset, command, inventory_kind))
+            resolved_fields.append(_resolve_inventory_command(command_node, inventory_kind))
         else:
-            resolved_fields.extend(_resolve_mem_copy(command_offset, command, address_index))
+            resolved_fields.extend(_resolve_mem_copy(command_node, address_index))
     return resolved_fields
 
 
-def _find_inventory_command_offsets(
-        mem_copies: list[tuple[int, EventCommand]],
-) -> dict[int, FieldKind]:
-    """The command offsets of this save state's item-array and quantity-array
+def _find_inventory_command_nodes(
+        mem_copies: list[CommandNode],
+) -> dict[NodeId, FieldKind]:
+    """The node IDs of this save state's item-array and quantity-array
     Mem Copies, keyed to which one they are (only when BOTH are present in
     the same save state). A save state with just one of the two (or neither)
     is left alone, so it falls through to the ordinary per-byte resolution
     below. That shouldn't ever happen"""
-    items_offset = None
-    quantities_offset = None
-    for command_offset, command in mem_copies:
-        base_address = mem_copy_destination(command)
+    items_node_id: NodeId | None = None
+    quantities_node_id: NodeId | None = None
+    for command_node in mem_copies:
+        base_address = mem_copy_destination(command_node.command)
         if base_address == ITEMS_BASE_ADDRESS:
-            items_offset = command_offset
+            items_node_id = command_node.node_id
         elif base_address == QUANTITIES_BASE_ADDRESS:
-            quantities_offset = command_offset
+            quantities_node_id = command_node.node_id
 
-    if items_offset is None or quantities_offset is None:
+    if items_node_id is None or quantities_node_id is None:
         return {}
-    return {items_offset: FieldKind.INVENTORY_ITEMS, quantities_offset: FieldKind.INVENTORY_QUANTITIES}
+    return {items_node_id: FieldKind.INVENTORY_ITEMS, quantities_node_id: FieldKind.INVENTORY_QUANTITIES}
 
 
-def _resolve_inventory_command(command_offset: int, command: EventCommand, kind: FieldKind) -> ResolvedField:
+def _resolve_inventory_command(command_node: CommandNode, kind: FieldKind) -> ResolvedField:
     """The whole Mem Copy as one field. Unlike the generic per-byte path,
     this never splits it into NUMERIC/RAW pieces, since InventoryEditorWidget
     (see editorui/inventoryeditor.py) interprets the whole span as one
     array of slots."""
-    base_address = mem_copy_destination(command)
-    data = mem_copy_data(command)
+    base_address = mem_copy_destination(command_node.command)
+    data = mem_copy_data(command_node.command)
     label = "Inventory Items" if kind == FieldKind.INVENTORY_ITEMS else "Inventory Quantities"
     return ResolvedField(
         address=base_address, length=len(data), kind=kind, label=label,
-        current_bytes=bytes(data), command_offset=command_offset, blob_offset=0,
+        current_bytes=bytes(data), command_node=command_node, blob_offset=0,
         group=grouping.group_for_address(base_address),
     )
 
 
 def _resolve_mem_copy(
-        command_offset: int,
-        command: EventCommand,
+        command_node: CommandNode,
         address_index: dict[int, list[MemoryFieldDef]],
 ) -> list[ResolvedField]:
-    base_address = mem_copy_destination(command)
-    data = mem_copy_data(command)
+    base_address = mem_copy_destination(command_node.command)
+    data = mem_copy_data(command_node.command)
 
     resolved_fields: list[ResolvedField] = []
     blob_offset = 0
@@ -200,7 +197,7 @@ def _resolve_mem_copy(
                 address=address, length=1, kind=FieldKind.DISABLED,
                 label="Practice save-state guard flag",
                 current_bytes=bytes(data[blob_offset:blob_offset + 1]),
-                command_offset=command_offset, blob_offset=blob_offset,
+                command_node=command_node, blob_offset=blob_offset,
                 group=grouping.group_for_address(address),
             ))
             blob_offset += 1
@@ -216,7 +213,7 @@ def _resolve_mem_copy(
                 address=address, length=1, kind=FieldKind.BITMASK,
                 label=_combined_label(bit_definitions),
                 current_bytes=bytes(data[blob_offset:blob_offset + 1]),
-                command_offset=command_offset, blob_offset=blob_offset,
+                command_node=command_node, blob_offset=blob_offset,
                 group=grouping.group_for_address(address),
                 bit_options=[BitFieldOption(d.bitmask, d.description) for d in bit_definitions],
             ))
@@ -233,7 +230,7 @@ def _resolve_mem_copy(
                 address=address, length=field_definition.length, kind=FieldKind.NUMERIC,
                 label=field_definition.description,
                 current_bytes=bytes(data[blob_offset:blob_offset + field_definition.length]),
-                command_offset=command_offset, blob_offset=blob_offset,
+                command_node=command_node, blob_offset=blob_offset,
                 group=grouping.group_for_address(address),
             ))
             blob_offset += field_definition.length
@@ -246,7 +243,7 @@ def _resolve_mem_copy(
                 address=address, length=span_length, kind=FieldKind.DISABLED,
                 label=representative.description,
                 current_bytes=bytes(data[blob_offset:blob_offset + span_length]),
-                command_offset=command_offset, blob_offset=blob_offset,
+                command_node=command_node, blob_offset=blob_offset,
                 group=grouping.group_for_address(address),
             ))
             blob_offset += span_length
@@ -256,7 +253,7 @@ def _resolve_mem_copy(
             address=address, length=1, kind=FieldKind.RAW,
             label=f"Unknown (${address:06X})",
             current_bytes=bytes(data[blob_offset:blob_offset + 1]),
-            command_offset=command_offset, blob_offset=blob_offset,
+            command_node=command_node, blob_offset=blob_offset,
             group=grouping.group_for_address(address),
         ))
         blob_offset += 1
@@ -288,19 +285,20 @@ def _combined_label(bit_definitions: list[MemoryFieldDef]) -> str:
     return ' / '.join(dict.fromkeys(d.description for d in bit_definitions))
 
 
-def apply_field_value(event: Event, resolved_field: ResolvedField, new_bytes: bytes) -> None:
-    """Overwrite `resolved_field`'s bytes in place.  `new_bytes` must match its length."""
+def apply_field_value(script: EventScript, resolved_field: ResolvedField, new_bytes: bytes) -> None:
+    """Overwrite `resolved_field`'s bytes on its live Mem Copy AST node.
+    `new_bytes` must match its length."""
     if len(new_bytes) != resolved_field.length:
         raise ValueError(
             f"Expected {resolved_field.length} byte(s) for {resolved_field.label!r}, "
             f"got {len(new_bytes)}"
         )
 
-    command = get_command(event.data, resolved_field.command_offset, event.platform)
-    data_start = mem_copy_data_offset(resolved_field.command_offset, command)
-    field_start = data_start + resolved_field.blob_offset
-
-    event.data[field_start:field_start + resolved_field.length] = new_bytes
+    script.patch_mem_copy_bytes(
+        resolved_field.command_node.node_id,
+        resolved_field.blob_offset,
+        new_bytes,
+    )
 
 
 def merge_consecutive_raw_fields(resolved_fields: list[ResolvedField]) -> list[ResolvedField]:
@@ -309,7 +307,7 @@ def merge_consecutive_raw_fields(resolved_fields: list[ResolvedField]) -> list[R
     render as hundreds of one-byte rows.
 
     Only fields contiguous within the same Mem Copy are merged -- a merged
-    field keeps the run's first command_offset/blob_offset, so the result is
+    field keeps the run's first command_node/blob_offset, so the result is
     still writable through apply_field_value()."""
     merged: list[ResolvedField] = []
     run: list[ResolvedField] = []
@@ -326,7 +324,7 @@ def merge_consecutive_raw_fields(resolved_fields: list[ResolvedField]) -> list[R
                 address=first.address, length=len(combined_bytes), kind=FieldKind.RAW,
                 label=f"Unknown (${first.address:06X}, {len(combined_bytes)} bytes)",
                 current_bytes=combined_bytes,
-                command_offset=first.command_offset, blob_offset=first.blob_offset,
+                command_node=first.command_node, blob_offset=first.blob_offset,
                 group=first.group,
             ))
         run.clear()
@@ -348,6 +346,6 @@ def _is_contiguous(previous: ResolvedField, following: ResolvedField) -> bool:
     """Whether `following` starts exactly where `previous` ends, inside the
     same Mem Copy's data blob."""
     return (
-        previous.command_offset == following.command_offset
+        previous.command_node.node_id == following.command_node.node_id
         and previous.blob_offset + previous.length == following.blob_offset
     )

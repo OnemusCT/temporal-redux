@@ -479,3 +479,9 @@ class TestSearchShortcutsSaveAndStrings:
         monkeypatch.setattr(QMessageBox, 'warning', lambda *a, **k: warnings.append(a))
         assert win._save_location(0) is False
         assert len(warnings) == 1
+
+    def test_location_selector_appends_hex_location_id(self, qtbot):
+        ev = build_event([EventCommand.return_cmd()])
+        win, _, _ = make_viewer(qtbot, {0x001: ev, 0x10F: ev})
+        labels = [win.location_selector.itemText(i) for i in range(win.location_selector.count())]
+        assert labels == ["Loc 1 (0x001)", "Loc 271 (0x10F)"]

@@ -722,7 +722,7 @@ class EventViewer(QMainWindow):
         self.location_selector.blockSignals(True)
         self.location_selector.clear()
         for loc_id, name in self.state.backend.get_location_list():
-            self.location_selector.addItem(name, loc_id)
+            self.location_selector.addItem(f"{name} (0x{loc_id:03X})", loc_id)
         self.location_selector.blockSignals(False)
 
         names = [self.location_selector.itemText(i) for i in range(self.location_selector.count())]

@@ -12,7 +12,7 @@ from eventast import CommandNode, EventScript, parse_event_script
 from jetsoftime import byteops
 from jetsoftime.ctevent import Event
 from jetsoftime.ctstrings import CTString
-from jetsoftime.eventcommand import EventCommand, Platform, get_command
+from jetsoftime.eventcommand import EventCommand, Platform
 from jetsoftime.eventfunction import EventFunction
 from practice.scanner import PracticeSaveState, PracticeSegment
 import temporalredux
@@ -144,44 +144,39 @@ def build_mem_copy_script(
     return script, mc_node
 
 
-def build_mem_copy_event(address: int, data_bytes: list[int]) -> tuple[Event, int]:
-    """One-object Event whose Startup is a single Mem Copy + Return.
-    Returns `(event, command_offset)` where `command_offset == OBJ_PTR_TABLE_SIZE` (0x20)."""
-    startup = EventFunction()
-    startup.add(EventCommand.mem_copy(address, bytearray(data_bytes)))
-    startup.add(EventCommand.return_cmd())
-    return build_event(startup), OBJ_PTR_TABLE_SIZE
-
-
-def build_two_mem_copy_event(
+def build_two_mem_copy_script(
     first_address: int,
-    first_bytes: list[int],
+    first_bytes: list[int] | bytes,
     second_address: int,
-    second_bytes: list[int],
-) -> tuple[Event, int, int]:
-    """One-object Event whose Startup holds two consecutive Mem Copies + Return.
-    Returns `(event, first_offset, second_offset)`."""
-    startup = EventFunction()
-    startup.add(EventCommand.mem_copy(first_address, bytearray(first_bytes)))
-    first_offset = OBJ_PTR_TABLE_SIZE
-    second_offset = first_offset + len(startup.data)
-    startup.add(EventCommand.mem_copy(second_address, bytearray(second_bytes)))
-    startup.add(EventCommand.return_cmd())
-    return build_event(startup), first_offset, second_offset
+    second_bytes: list[int] | bytes,
+    *,
+    platform: Platform = Platform.SNES,
+) -> tuple[EventScript, CommandNode, CommandNode]:
+    """One-object EventScript whose Startup holds two consecutive Mem Copies + Return.
+    Returns `(script, first_node, second_node)`."""
+    script = EventScript(platform=platform)
+    script.append_object([
+        EventCommand.mem_copy(first_address, bytearray(first_bytes)),
+        EventCommand.mem_copy(second_address, bytearray(second_bytes)),
+        EventCommand.return_cmd(),
+    ])
+    body = script.get_owned_function(0, 0).body
+    first_node, second_node = body[0], body[1]
+    assert isinstance(first_node, CommandNode) and isinstance(second_node, CommandNode)
+    return script, first_node, second_node
 
 
 def make_save_state(
-    event: Event,
-    *command_offsets: int,
+    *mem_copy_nodes: CommandNode,
     location_id: int = 0,
     location_name: str = "Test Room",
     guard_value: int = 1,
 ) -> PracticeSaveState:
-    mem_copies = [
-        (offset, get_command(event.data, offset, event.platform))
-        for offset in command_offsets
-    ]
-    segment = PracticeSegment(guard_offset=0, mem_copies=mem_copies, guard_value=guard_value)
+    segment = PracticeSegment(
+        guard_node=None,
+        mem_copies=list(mem_copy_nodes),
+        guard_value=guard_value,
+    )
     return PracticeSaveState(
         location_id=location_id,
         location_name=location_name,

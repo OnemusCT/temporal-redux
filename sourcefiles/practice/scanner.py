@@ -18,15 +18,24 @@ value, in execution order.
 Segments are not confined to Object 0's Startup function.  A second save
 state in particular can live in an unrelated object and function (for
 example, the Load Stats state for Masamune), so every object's every
-function is searched.
+OwnedFunction is searched.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
+import warnings
 
+from eventast import (
+    CommandNode,
+    ConditionalNode,
+    EventScript,
+    OwnedFunction,
+    RawConditionalNode,
+    Statement,
+)
 from gamebackend import GameBackend
-from jetsoftime.ctevent import Event
-from jetsoftime.eventcommand import EventCommand, Operation, get_command
+from jetsoftime.eventcommand import EventCommand, Operation
 
 PRACTICE_FLAG_ADDRESS = 0x7F0021
 MEM_COPY_COMMAND = 0x4E
@@ -47,17 +56,21 @@ _EXPECTED_OPERATOR = int(Operation.EQUALS)
 _UNSCANNABLE_LOCATION_NAME_MARKER = "(Bad Event Data Packet)"
 
 
+class MalformedPracticeGuardError(ValueError):
+    """Raised when a practice-flag guard conditional has a misaligned or
+    overlapping jump target (parsed as RawConditionalNode)."""
+
+
 @dataclass
 class PracticeSegment:
     """One practice-flag-guarded block whose body writes state.
 
-    `mem_copies` pairs each Mem Copy command with its absolute byte offset
-    in the owning Event's `data`, so edited values can be written back.
-    `guard_value` is the flag value this block is gated on, i.e. which of
-    the location's save states it belongs to.
+    `guard_node` is the owning ConditionalNode, `mem_copies` holds the live
+    Mem Copy CommandNodes in execution order, and `guard_value` is the flag
+    value this block is gated on.
     """
-    guard_offset: int
-    mem_copies: list[tuple[int, EventCommand]]
+    guard_node: Optional[ConditionalNode]
+    mem_copies: list[CommandNode]
     guard_value: int
 
 
@@ -74,8 +87,8 @@ class PracticeSaveState:
         return (self.location_id, self.guard_value)
 
     @property
-    def mem_copies_in_order(self) -> list[tuple[int, EventCommand]]:
-        """Every Mem Copy across all segments, in execution order."""
+    def mem_copies_in_order(self) -> list[CommandNode]:
+        """Every Mem Copy CommandNode across all segments, in execution order."""
         return [mem_copy for segment in self.segments for mem_copy in segment.mem_copies]
 
 
@@ -99,92 +112,72 @@ def mem_copy_data(command: EventCommand) -> bytearray:
     return command.args[3]
 
 
-def mem_copy_data_offset(command_offset: int, command: EventCommand) -> int:
-    """Absolute offset of `command`'s data blob within the owning Event's
-    `data`, given the command's own absolute offset. The blob is the last
-    arg and sits at the end of the encoded command."""
-    return command_offset + len(command) - len(mem_copy_data(command))
+def _practice_guard_value(condition: EventCommand) -> Optional[int]:
+    """If `condition` is a nonzero practice-flag guard (`0x7F0021 == N`),
+    return `N`; otherwise None."""
+    if condition.command != _GUARD_COMMAND or len(condition.args) < 3:
+        return None
+    offset, value, operator = condition.args[0], condition.args[1], condition.args[2]
+    if offset == _FLAG_OFFSET and operator == _EXPECTED_OPERATOR and value != 0:
+        return value
+    return None
 
 
-def refresh_save_state(event: Event, save_state: PracticeSaveState) -> None:
-    """Re-decode `save_state`'s cached Mem Copy commands from `event.data`.
-
-    The cached EventCommand objects hold a snapshot of their payload taken
-    when the event was scanned, so any in-place write to `event.data` (see
-    fields.apply_field_value / dumpapply.apply_location_dump) leaves them
-    stale. Offsets are unaffected because no write changes a command's
-    size."""
-    for segment in save_state.segments:
-        segment.mem_copies = [
-            (command_offset, get_command(event.data, command_offset, event.platform))
-            for command_offset, _stale_command in segment.mem_copies
-        ]
+def _collect_mem_copies(stmts: list[Statement]) -> list[CommandNode]:
+    """Collect every Mem Copy CommandNode inside `stmts` in execution order."""
+    found: list[CommandNode] = []
+    for stmt in stmts:
+        if isinstance(stmt, CommandNode) and stmt.command.command == MEM_COPY_COMMAND:
+            found.append(stmt)
+        elif isinstance(stmt, ConditionalNode):
+            found.extend(_collect_mem_copies(stmt.body))
+    return found
 
 
-def _unique_function_ranges(event: Event) -> list[tuple[int, int]]:
-    """Every distinct [start, end) command range across all objects and
-    functions.  Several function slots routinely point at the same offset
-    (an object whose functions are all empty/aliased), so identical ranges
-    are collapsed rather than walked repeatedly."""
-    return sorted({
-        (start, end) for start, end in event.get_all_function_bounds()
-        if 0 <= start < end <= len(event.data)
-    })
-
-
-def find_practice_segments(event: Event) -> list[PracticeSegment]:
+def find_practice_segments(script: EventScript) -> list[PracticeSegment]:
     """Every practice-flag-guarded, Mem-Copy-bearing block anywhere in
-    `event`, in address order, each tagged with the guard value that
-    selects it.
-
-    Ranges from different objects can overlap or nest, so a guard already
-    collected is never collected twice.
-    """
-    if event.num_objects == 0:
+    `script`, in execution order, each tagged with the guard value that
+    selects it."""
+    if script.num_objects == 0 or script.is_corrupt:
         return []
 
     segments: list[PracticeSegment] = []
-    seen_guard_offsets: set[int] = set()
 
-    for range_start, range_end in _unique_function_ranges(event):
-        position = range_start
-        while True:
-            position, guard = event.find_command_opt([_GUARD_COMMAND], position, range_end)
-            if position is None:
-                break
+    def _scan_body(stmts: list[Statement]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ConditionalNode):
+                guard_value = _practice_guard_value(stmt.condition)
+                if guard_value is not None:
+                    mem_copies = _collect_mem_copies(stmt.body)
+                    if mem_copies:
+                        segments.append(PracticeSegment(stmt, mem_copies, guard_value))
+                else:
+                    # Descend into non-guard conditionals so any nested
+                    # practice-flag guard is still found.
+                    _scan_body(stmt.body)
+            elif isinstance(stmt, RawConditionalNode):
+                guard_value = _practice_guard_value(stmt.condition)
+                if guard_value is not None:
+                    raise MalformedPracticeGuardError(
+                        f"Misaligned practice guard (value={guard_value}) at node {stmt.node_id}"
+                    )
 
-            offset, value, operator, _ = guard.args
-            if (
-                    offset == _FLAG_OFFSET
-                    and operator == _EXPECTED_OPERATOR
-                    and value != 0
-                    and position not in seen_guard_offsets
-            ):
-                body_start = position + len(guard)
-                body = event.get_jump_block(position)
-                mem_copies = [
-                    (body_start + body.offsets[index], command)
-                    for index, command in enumerate(body.commands)
-                    if command.command == MEM_COPY_COMMAND
-                ]
-                if mem_copies:
-                    seen_guard_offsets.add(position)
-                    segments.append(PracticeSegment(position, mem_copies, value))
+    for obj in script.objects:
+        for slot in obj.slots:
+            if isinstance(slot, OwnedFunction):
+                _scan_body(slot.body)
 
-            position += len(guard)
-
-    segments.sort(key=lambda segment: segment.guard_offset)
     return segments
 
 
 def find_practice_save_states(
-        event: Event,
+        script: EventScript,
         location_id: int,
         location_name: str,
 ) -> list[PracticeSaveState]:
-    """`event`'s save states, one per distinct guard value, ordered by value."""
+    """`script`'s save states, one per distinct guard value, ordered by value."""
     segments_by_value: dict[int, list[PracticeSegment]] = {}
-    for segment in find_practice_segments(event):
+    for segment in find_practice_segments(script):
         segments_by_value.setdefault(segment.guard_value, []).append(segment)
 
     return [
@@ -206,8 +199,17 @@ def scan_backend_for_save_states(backend: GameBackend) -> dict[SaveStateKey, Pra
         if is_unscannable_location(location_name):
             continue
 
-        event = backend.get_script(location_id)
-        for save_state in find_practice_save_states(event, location_id, location_name):
+        script = backend.get_script(location_id)
+        try:
+            location_states = find_practice_save_states(script, location_id, location_name)
+        except MalformedPracticeGuardError as error:
+            warnings.warn(
+                f"Skipping location 0x{location_id:03X} ({location_name}): {error}",
+                stacklevel=2,
+            )
+            continue
+
+        for save_state in location_states:
             save_states[save_state.key] = save_state
 
     return save_states
