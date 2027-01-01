@@ -16,8 +16,8 @@ NodeId = NewType("NodeId", int)
 FUNCTIONS_PER_OBJECT = 16
 OBJ_PTR_TABLE_SIZE = FUNCTIONS_PER_OBJECT * 2  # 32 bytes per object
 MAX_SNES_OBJECTS = 0x40
-MAX_OBJECTS = 0xFF  # Single-byte object count in packet header
-MAX_SNES_EVENT_SIZE = 0x1700
+MAX_PC_OBJECTS = 0x80  # 128 objects: max addressable by 1-byte (2 * obj_id) operands
+MAX_SNES_EVENT_SIZE = 0x1700  # Enforced at ROM write-back time, not during AST compilation
 MAX_JUMP_OFFSET = 0xFF
 MAX_CONDITIONAL_BODY_BYTES = MAX_JUMP_OFFSET - 1  # jump_bytes = body_len + 1 <= 255
 MAX_SCRIPT_ADDRESS = 0xFFFF

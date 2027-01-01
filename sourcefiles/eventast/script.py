@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 from typing import TypeAlias
+import warnings
 
 from jetsoftime import ctstrings
 from jetsoftime.ctdecompress import decompress
@@ -26,7 +27,7 @@ from eventast.nodes import (
     FunctionSlot,
     GotoNode,
     JumpTarget,
-    MAX_OBJECTS,
+    MAX_PC_OBJECTS,
     MAX_SNES_OBJECTS,
     MidInstructionTarget,
     NodeId,
@@ -148,6 +149,23 @@ def _collect_subtree_ids(stmt: Statement, out: set[NodeId]) -> None:
             _collect_subtree_ids(child, out)
 
 
+def _sanitize_edit_target(
+    target: JumpTarget | None,
+    *,
+    stacklevel: int = 3,
+) -> JumpTarget | None:
+    """Prevent edits from creating new MidInstructionTargets; snap to command start and warn."""
+    if isinstance(target, MidInstructionTarget):
+        warnings.warn(
+            f"Edits cannot create MidInstructionTarget (node {target.node_id} "
+            f"+{target.byte_offset}); snapped to start of node {target.node_id}.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+        return NodeTarget(target.node_id)
+    return target
+
+
 class EventScript:
     """Structured AST representation of a Chrono Trigger location event script.
 
@@ -190,9 +208,10 @@ class EventScript:
             raise ValueError("Cannot mutate a corrupt raw-passthrough script.")
 
     def _check_object_capacity(self) -> None:
-        if self.platform == Platform.SNES and len(self.objects) >= MAX_SNES_OBJECTS:
-            raise ObjectLimitError("No room for additional objects.")
-        if len(self.objects) >= MAX_OBJECTS:
+        max_objects = (
+            MAX_SNES_OBJECTS if self.platform == Platform.SNES else MAX_PC_OBJECTS
+        )
+        if len(self.objects) >= max_objects:
             raise ObjectLimitError("No room for additional objects.")
 
     def _validate_obj_idx(self, obj_idx: int, *, allow_end: bool = False) -> None:
@@ -458,7 +477,12 @@ class EventScript:
         fallback_opcode: int = 0x10,
         fallback_raw_offset: int = 0,
     ) -> JumpTarget:
-        """Convert an absolute bytecode address (e.g. from GotoMenu) into a symbolic JumpTarget."""
+        """Convert an absolute bytecode address (e.g. from GotoMenu) into a symbolic JumpTarget.
+
+        Edits never create new MidInstructionTargets: if `target_addr` falls
+        strictly inside a command's bytes, emits a `UserWarning` and snaps the
+        target to the start of that command (`NodeTarget`).
+        """
         lay = self.layout()
         for nid, offset in lay.node_offset.items():
             if offset == target_addr:
@@ -468,7 +492,14 @@ class EventScript:
         for nid, offset in lay.node_offset.items():
             hdr_len = lay.node_size[nid] - lay.cond_body_size.get(nid, 0)
             if offset < target_addr < offset + hdr_len:
-                return MidInstructionTarget(nid, target_addr - offset)
+                warnings.warn(
+                    f"Jump target 0x{target_addr:04X} falls mid-instruction inside "
+                    f"node {nid} (0x{offset:04X}..0x{offset + hdr_len:04X}); "
+                    f"snapped to command start at 0x{offset:04X}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return NodeTarget(nid)
         return RawRelativeTarget(fallback_opcode, fallback_raw_offset)
 
     # ------------------------------------------------------------------ #
@@ -489,9 +520,10 @@ class EventScript:
             copied.args[-1] = 1
             return ConditionalNode(node_id=nid, condition=copied, body=[])
         if is_goto_command(copied):
+            sanitized = _sanitize_edit_target(target, stacklevel=3)
             resolved_target = (
-                target
-                if target is not None
+                sanitized
+                if sanitized is not None
                 else RawRelativeTarget(copied.command, copied.args[-1])
             )
             return GotoNode(node_id=nid, target=resolved_target, original_opcode=copied.command)
@@ -547,7 +579,7 @@ class EventScript:
         is_new_goto = is_goto_command(new_cmd)
 
         # Resolve implicit Goto target BEFORE mutating the AST so addresses match pre-edit layout.
-        resolved_goto_target = target
+        resolved_goto_target = _sanitize_edit_target(target, stacklevel=3)
         if is_new_goto and resolved_goto_target is None:
             lay = self.layout()
             src_addr = lay.node_offset[node_id]
@@ -565,30 +597,47 @@ class EventScript:
         if isinstance(old_stmt, ConditionalNode) and is_new_cond:
             old_stmt.condition = copied
             old_stmt.zero_jump_raw = False
-            self.mark_dirty()
-            return old_stmt
-
-        if is_new_cond:
-            copied.args[-1] = 1
-            replacement: Statement = ConditionalNode(node_id=node_id, condition=copied, body=[])
-        elif is_new_goto:
-            assert resolved_goto_target is not None
-            replacement = GotoNode(
-                node_id=node_id,
-                target=resolved_goto_target,
-                original_opcode=copied.command,
-            )
+            result: Statement = old_stmt
         else:
-            replacement = CommandNode(node_id=node_id, command=copied)
+            if is_new_cond:
+                copied.args[-1] = 1
+                replacement: Statement = ConditionalNode(node_id=node_id, condition=copied, body=[])
+            elif is_new_goto:
+                assert resolved_goto_target is not None
+                replacement = GotoNode(
+                    node_id=node_id,
+                    target=resolved_goto_target,
+                    original_opcode=copied.command,
+                )
+            else:
+                replacement = CommandNode(node_id=node_id, command=copied)
 
-        if isinstance(old_stmt, ConditionalNode) and old_stmt.body:
-            # Promote former conditional body into parent immediately after the replaced node.
-            container.body[idx: idx + 1] = [replacement, *old_stmt.body]
-        else:
-            container.body[idx] = replacement
+            if isinstance(old_stmt, ConditionalNode) and old_stmt.body:
+                # Promote former conditional body into parent immediately after the replaced node.
+                container.body[idx: idx + 1] = [replacement, *old_stmt.body]
+            else:
+                container.body[idx] = replacement
+            result = replacement
+
+        # Preexisting MidInstructionTargets into the edited node are snapped to its start
+        # because its internal byte layout has been touched.
+        for stmt in self.iter_statements():
+            if (
+                isinstance(stmt, (GotoNode, RawConditionalNode))
+                and isinstance(stmt.target, MidInstructionTarget)
+                and stmt.target.node_id == node_id
+            ):
+                byte_off = stmt.target.byte_offset
+                stmt.target = NodeTarget(node_id)
+                warnings.warn(
+                    f"Node {node_id} was modified while targeted mid-instruction "
+                    f"(+{byte_off}) by node {stmt.node_id}; snapped jump to start of node {node_id}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         self.mark_dirty()
-        return replacement
+        return result
 
     def delete_nodes(self, node_ids: Iterable[NodeId]) -> list[Statement]:
         """Delete the specified nodes (and descendants of deleted conditionals).

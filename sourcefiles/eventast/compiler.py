@@ -24,7 +24,7 @@ from eventast.nodes import (
     JumpRangeError,
     JumpTarget,
     MAX_JUMP_OFFSET,
-    MAX_OBJECTS,
+    MAX_PC_OBJECTS,
     MAX_SCRIPT_ADDRESS,
     MAX_SNES_OBJECTS,
     MidInstructionTarget,
@@ -67,6 +67,8 @@ def _resolve_jump_target_addr(
     source_node_id: NodeId,
     target: JumpTarget,
     node_offset: dict[NodeId, int],
+    node_size: dict[NodeId, int],
+    cond_body_size: dict[NodeId, int],
     func_span: dict[tuple[ObjectId, int], tuple[int, int]],
     script_end: int,
 ) -> int:
@@ -99,6 +101,12 @@ def _resolve_jump_target_addr(
                 raise DanglingJumpError(
                     source_node_id,
                     f"Jump at node {source_node_id} targets nonexistent node {target_id}",
+                )
+            hdr_len = node_size[target_id] - cond_body_size.get(target_id, 0)
+            if not (0 < byte_offset < hdr_len):
+                raise CompileError(
+                    f"Mid-instruction jump at node {source_node_id} has out-of-bounds "
+                    f"offset +{byte_offset} for node {target_id} (command length {hdr_len})"
                 )
             return base + byte_offset
 
@@ -215,7 +223,12 @@ def _emit_with_jump_arg(cmd: EventCommand, jump_val: int) -> bytearray:
 
 
 def compile_event_script(script: EventScript) -> CompiledScript:
-    """Lower an EventScript AST to raw bytecode + ScriptLayout in two O(N) passes."""
+    """Lower an EventScript AST to raw bytecode + ScriptLayout in two O(N) passes.
+
+    Enforces platform object limits and the 16-bit pointer ceiling
+    (`MAX_SCRIPT_ADDRESS`). The tighter SNES decompressed RAM buffer ceiling
+    (`MAX_SNES_EVENT_SIZE`) is intentionally enforced at ROM write-back time.
+    """
     if script.raw_passthrough is not None:
         raw = bytearray(script.raw_passthrough)
         if not raw:
@@ -227,14 +240,13 @@ def compile_event_script(script: EventScript) -> CompiledScript:
         )
 
     num_objects = len(script.objects)
-    if script.platform == Platform.SNES and num_objects > MAX_SNES_OBJECTS:
+    max_objects = (
+        MAX_SNES_OBJECTS if script.platform == Platform.SNES else MAX_PC_OBJECTS
+    )
+    if num_objects > max_objects:
+        plat_name = "SNES" if script.platform == Platform.SNES else "PC"
         raise ObjectLimitError(
-            f"SNES event script cannot have more than 0x{MAX_SNES_OBJECTS:02X} objects "
-            f"(got 0x{num_objects:02X})"
-        )
-    if num_objects > MAX_OBJECTS:
-        raise ObjectLimitError(
-            f"Event script cannot have more than 0x{MAX_OBJECTS:02X} objects "
+            f"{plat_name} event script cannot have more than 0x{max_objects:02X} objects "
             f"(got 0x{num_objects:02X})"
         )
 
@@ -352,7 +364,13 @@ def compile_event_script(script: EventScript) -> CompiledScript:
                             )
                     else:
                         target_addr = _resolve_jump_target_addr(
-                            stmt.node_id, target, node_offset, func_span, script_end
+                            stmt.node_id,
+                            target,
+                            node_offset,
+                            node_size,
+                            cond_body_size,
+                            func_span,
+                            script_end,
                         )
                         if target_addr >= goto_addr + 2:
                             opcode = 0x10
@@ -380,7 +398,13 @@ def compile_event_script(script: EventScript) -> CompiledScript:
                         jump_val = target.raw_offset
                     else:
                         target_addr = _resolve_jump_target_addr(
-                            stmt.node_id, target, node_offset, func_span, script_end
+                            stmt.node_id,
+                            target,
+                            node_offset,
+                            node_size,
+                            cond_body_size,
+                            func_span,
+                            script_end,
                         )
                         jump_val = target_addr - (cond_addr + len(cond)) + 1
                     if not (0 <= jump_val <= MAX_JUMP_OFFSET):
