@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QMainWindow
 
 from editorui.commanditem import CommandItem
 from editorui.commanditemmodel import CommandModel
+from eventast import CommandNode, EventScript, parse_event_script
 from jetsoftime import byteops
 from jetsoftime.ctevent import Event
 from jetsoftime.ctstrings import CTString
@@ -100,6 +101,49 @@ def build_minimal_event() -> Event:
     return build_event([EventCommand.return_cmd()])
 
 
+def build_script(
+    obj_funcs: (
+        list[dict[int, bytearray | bytes | EventFunction | Iterable[EventCommand]]]
+        | bytearray
+        | bytes
+        | EventFunction
+        | Iterable[EventCommand]
+    ),
+    *,
+    platform: Platform = Platform.SNES,
+    strings: list[CTString] | None = None,
+) -> EventScript:
+    """Build a synthetic EventScript AST from per-object function bytecode or commands."""
+    legacy = build_event(obj_funcs, platform=platform, strings=strings)
+    script = parse_event_script(legacy.get_bytearray(), platform=platform)
+    if strings is not None:
+        script.strings = list(strings)
+    return script
+
+
+def build_minimal_script(*, platform: Platform = Platform.SNES) -> EventScript:
+    """Single-object EventScript whose Startup holds a single Return (0x00) command."""
+    return build_script([EventCommand.return_cmd()], platform=platform)
+
+
+def build_mem_copy_script(
+    address: int,
+    data_bytes: list[int] | bytes,
+    *,
+    platform: Platform = Platform.SNES,
+) -> tuple[EventScript, CommandNode]:
+    """One-object EventScript whose Startup holds a Mem Copy + Return.
+    Returns `(script, mem_copy_node)`."""
+    script = EventScript(platform=platform)
+    script.append_object([
+        EventCommand.mem_copy(address, bytearray(data_bytes)),
+        EventCommand.return_cmd(),
+    ])
+    mc_node = script.get_owned_function(0, 0).body[0]
+    assert isinstance(mc_node, CommandNode)
+    return script, mc_node
+
+
 def build_mem_copy_event(address: int, data_bytes: list[int]) -> tuple[Event, int]:
     """One-object Event whose Startup is a single Mem Copy + Return.
     Returns `(event, command_offset)` where `command_offset == OBJ_PTR_TABLE_SIZE` (0x20)."""
@@ -166,7 +210,7 @@ class StubBackend:
 
     def __init__(
         self,
-        events: Event | dict[int, Event] | None = None,
+        events: Event | EventScript | dict[int, Event | EventScript] | None = None,
         *,
         locations: list[tuple[int, str]] | None = None,
         platform: Platform | None = None,
@@ -174,8 +218,8 @@ class StubBackend:
         write_error: Exception | None = None,
     ):
         if events is None:
-            self._events: dict[int, Event] = {}
-        elif isinstance(events, Event):
+            self._events: dict[int, Event | EventScript] = {}
+        elif isinstance(events, (Event, EventScript)):
             self._events = {0: events}
         else:
             self._events = dict(events)

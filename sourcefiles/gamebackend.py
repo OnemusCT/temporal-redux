@@ -2,7 +2,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from jetsoftime import ctevent
+from eventast import EventScript
 from jetsoftime.ctrom import CTRom
 from jetsoftime.base import basepatch
 from jetsoftime.eventcommand import Platform
@@ -12,7 +12,7 @@ class GameBackend(ABC):
     """Abstract interface for a game data backend (SNES ROM or PC data files)."""
 
     @abstractmethod
-    def get_script(self, location_id: int) -> ctevent.Event:
+    def get_script(self, location_id: int) -> EventScript:
         pass
 
     @abstractmethod
@@ -71,7 +71,7 @@ class SnesBackend(GameBackend):
         basepatch.mark_actual_script_space_used(rom)
         return cls(rom)
 
-    def get_script(self, location_id: int) -> ctevent.Event:
+    def get_script(self, location_id: int) -> EventScript:
         return self._ct_rom.script_manager.get_script(location_id)
 
     def get_location_list(self) -> list[tuple[int, str]]:

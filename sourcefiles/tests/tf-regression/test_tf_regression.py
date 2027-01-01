@@ -105,6 +105,7 @@ def test_tf_regression(snes_backend, loc_id):
     except SystemExit:
         pytest.skip(f"Script for location 0x{loc_id:03X} could not be decompressed")
     tr_tree = process_script(event)
+    layout = event.layout()
     tf_data = _parse_tf_file(_INPUT_DIR / f"LocEvents{loc_id:03X}.txt")
 
     failures: list[str] = []
@@ -124,7 +125,7 @@ def test_tf_regression(snes_backend, loc_id):
 
             if func_idx > 0:
                 prev_func_id = obj_item.children[func_idx - 1].func_id
-                if event.get_function_start(obj_idx, ct_func_id) == event.get_function_start(obj_idx, prev_func_id):
+                if layout.slot_ptr[(obj_idx, ct_func_id)] == layout.slot_ptr[(obj_idx, prev_func_id)]:
                     continue
 
             if not tr_cmds:

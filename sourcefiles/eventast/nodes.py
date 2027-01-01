@@ -124,6 +124,18 @@ class DanglingLinkError(CompileError):
         )
 
 
+class EmptyFunctionError(CompileError):
+    """Raised when an OwnedFunction compiles to zero bytes."""
+
+    def __init__(self, obj_index: int, func_id: int, message: str = ""):
+        self.obj_index = obj_index
+        self.func_id = func_id
+        super().__init__(
+            message
+            or f"OwnedFunction at Obj {obj_index:02X} Func {func_id:X} cannot be empty (0 bytes)"
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Jump and link target references                                             #
 # --------------------------------------------------------------------------- #

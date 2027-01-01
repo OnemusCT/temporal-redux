@@ -4,7 +4,8 @@ import shutil
 import struct
 from pathlib import Path
 
-from jetsoftime import ctevent, ctstrings
+from eventast import EventScript, script_digest
+from jetsoftime import ctstrings
 from jetsoftime.eventcommand import Platform
 from gamebackend import GameBackend
 from editorui.lookups import locations
@@ -131,8 +132,8 @@ def _pc_str_to_ct_ascii(s: str) -> str:
 class PcBackend(GameBackend):
     def __init__(self, path: Path):
         self._gd = GameData(str(path))
-        self._script_cache: dict[int, ctevent.Event] = {}
-        # Fingerprint of get_bytearray() at load time (or as of the last
+        self._script_cache: dict[int, EventScript] = {}
+        # Fingerprint of to_packet_bytes() at load time (or as of the last
         # write_script()), used to detect unsaved edits
         self._orig_digest_cache: dict[int, bytes] = {}
         # scene_index -> script_index (from mapinfo header)
@@ -141,7 +142,7 @@ class PcBackend(GameBackend):
         self._msg_prefix: str | None = discover_msg_prefix(self._gd)
         self._build_location_list()
 
-    def _attach_strings(self, event: ctevent.Event) -> None:
+    def _attach_strings(self, event: EventScript) -> None:
         if self._msg_prefix is None:
             return
 
@@ -189,16 +190,16 @@ class PcBackend(GameBackend):
             except Exception:
                 pass
 
-    def get_script(self, location_id: int) -> ctevent.Event:
+    def get_script(self, location_id: int) -> EventScript:
         if location_id in self._script_cache:
             return self._script_cache[location_id]
 
         script_index = self._scene_to_script[location_id]
         raw = read_scene_script_raw(self._gd, script_index)
-        event = ctevent.Event.from_pc_data(raw)
+        event = EventScript.from_pc_data(raw)
         self._attach_strings(event)
         self._script_cache[location_id] = event
-        self._orig_digest_cache[location_id] = ctevent.script_digest(event)
+        self._orig_digest_cache[location_id] = script_digest(event)
         return event
 
     def get_location_list(self) -> list[tuple[int, str]]:
@@ -210,13 +211,13 @@ class PcBackend(GameBackend):
         script_index = self._scene_to_script[location_id]
         event = self._script_cache[location_id]
         vpath = f"Game/field/atel/Atel_{script_index:04d}.dat"
-        self._gd.write(vpath, bytes(event.get_bytearray()))
-        self._orig_digest_cache[location_id] = ctevent.script_digest(event)
+        self._gd.write(vpath, bytes(event.to_packet_bytes()))
+        self._orig_digest_cache[location_id] = script_digest(event)
 
     def is_script_modified(self, location_id: int) -> bool:
         if location_id not in self._script_cache:
             return False
-        current_digest = ctevent.script_digest(self._script_cache[location_id])
+        current_digest = script_digest(self._script_cache[location_id])
         return current_digest != self._orig_digest_cache.get(location_id)
 
     def discard_script_changes(self, location_id: int) -> None:

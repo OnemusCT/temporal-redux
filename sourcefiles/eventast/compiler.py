@@ -13,6 +13,7 @@ from eventast.nodes import (
     ConditionalNode,
     DanglingJumpError,
     DanglingLinkError,
+    EmptyFunctionError,
     EmptyPointerStrategy,
     EmptySlot,
     FUNCTIONS_PER_OBJECT,
@@ -295,7 +296,7 @@ def compile_event_script(script: EventScript) -> CompiledScript:
                 case _:
                     raise TypeError(f"Unknown Statement type: {type(stmt)!r}")
 
-    for obj in script.objects:
+    for obj_idx, obj in enumerate(script.objects):
         if obj.uid in obj_start:
             raise CompileError(f"Duplicate ObjectId {obj.uid} in EventScript")
         obj_start[obj.uid] = cursor
@@ -304,6 +305,8 @@ def compile_event_script(script: EventScript) -> CompiledScript:
                 func_start = cursor
                 layout_statements(slot.body)
                 cursor += len(slot.trailing_raw)
+                if cursor == func_start:
+                    raise EmptyFunctionError(obj_idx, func_id)
                 func_span[(obj.uid, func_id)] = (func_start, cursor)
 
     script_end = cursor

@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 from typing import ByteString, Optional, Union, Tuple
 
+from eventast import EventScript, MAX_SNES_EVENT_SIZE, script_digest as ast_script_digest
 from .ctdecompress import compress, decompress, get_compressed_length, \
     get_compressed_packet
 from .ctenums import LocID
@@ -75,7 +76,7 @@ _BETA_PROBE_OFFSET = 0xFF05
 _BETA_PROBE_VALUE = 0xC7
 
 # Chrono Trigger's SNES decompressed event RAM buffer is 0x1700 (5888) bytes.
-_MAX_SNES_EVENT_SIZE = 0x1700
+_MAX_SNES_EVENT_SIZE = MAX_SNES_EVENT_SIZE
 
 _OBJ_REF_CMDS = [
     0x02, 0x03, 0x04, 0x0A, 0x0B, 0x0C,
@@ -1592,9 +1593,9 @@ class ScriptManager:
                  event_data_ptr=DEFAULT_EVENT_PTR_ST):
         self.fsrom = fsrom
 
-        self.script_dict: dict[LocID, Event] = {}
+        self.script_dict: dict[LocID, EventScript] = {}
         self.orig_len_dict: dict[LocID, int] = {}
-        # Fingerprint of get_bytearray() at load time (or as of the last
+        # Fingerprint of to_packet_bytes() at load time (or as of the last
         # write_script_to_rom()), used to detect unsaved edits
         self.orig_digest_dict: dict[LocID, bytes] = {}
 
@@ -1605,29 +1606,29 @@ class ScriptManager:
         for loc_id in location_list:
             self._load_location(loc_id)
 
-    def _load_location(self, loc_id: LocID) -> Event:
+    def _load_location(self, loc_id: LocID) -> EventScript:
         """Read loc_id's script fresh from the rom and (re)populate every
         per-location cache from it. The single place all three are written
         together, so they cannot drift apart."""
-        script = Event.from_rom_location(
+        script = EventScript.from_rom_location(
             self.fsrom.getbuffer(), loc_id, self.event_data_ptr)
         self.script_dict[loc_id] = script
         self.orig_len_dict[loc_id] = \
             get_compressed_event_length(self.fsrom.getbuffer(), loc_id, self.event_data_ptr)
-        self.orig_digest_dict[loc_id] = script_digest(script)
+        self.orig_digest_dict[loc_id] = ast_script_digest(script)
         return script
 
     # A note:  If a script obtained by get_script is edited it will edit
     # the copy in the manager.  This is how I think it should be since
     # making copies, editing copies and then re-setting the manager is
     # clunky.
-    def get_script(self, loc_id: LocID) -> Event:
+    def get_script(self, loc_id: LocID) -> EventScript:
         if loc_id not in self.script_dict:
             return self._load_location(loc_id)
 
         return self.script_dict[loc_id]
 
-    def set_script(self, script, loc_id: LocID):
+    def set_script(self, script: EventScript, loc_id: LocID):
         if loc_id not in self.script_dict:
             # Caches the rom's own version first, so the incoming script
             # correctly reads as a modification of it.
@@ -1640,7 +1641,7 @@ class ScriptManager:
         loaded or last written to the rom."""
         if loc_id not in self.script_dict:
             return False
-        return script_digest(self.script_dict[loc_id]) != self.orig_digest_dict.get(loc_id)
+        return ast_script_digest(self.script_dict[loc_id]) != self.orig_digest_dict.get(loc_id)
 
     def discard_script(self, loc_id: LocID) -> None:
         """Reload loc_id's script fresh from the rom, discarding any
@@ -1666,7 +1667,7 @@ class ScriptManager:
                             FSWriteType.MARK_FREE)
         return script_ptr
 
-    def _allocate_and_write_strings(self, script: Event) -> None:
+    def _allocate_and_write_strings(self, script: EventScript) -> None:
         """Find space for `script`'s edited strings, write them out, and
         point the script at them."""
         spaceman = self.fsrom.space_manager
@@ -1720,7 +1721,7 @@ class ScriptManager:
         script = self.get_script(loc_id)
         script.modified_strings = False
         self.orig_len_dict[loc_id] = len(compr_event)
-        self.orig_digest_dict[loc_id] = script_digest(script)
+        self.orig_digest_dict[loc_id] = ast_script_digest(script)
 
     # writes the script to the specified locations
     def write_script_to_rom(self, loc_id: LocID, free_old: bool = True):
@@ -1729,7 +1730,7 @@ class ScriptManager:
         spaceman = self.fsrom.space_manager
 
         script = self.get_script(loc_id)
-        raw_bytes = script.get_bytearray()
+        raw_bytes = script.to_packet_bytes()
         if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
             raise ValueError(
                 f"Location 0x{loc_id:03X} event packet size "
@@ -1741,7 +1742,7 @@ class ScriptManager:
 
         if script.modified_strings:
             self._allocate_and_write_strings(script)
-            raw_bytes = script.get_bytearray()
+            raw_bytes = script.to_packet_bytes()
             if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
                 raise ValueError(
                     f"Location 0x{loc_id:03X} event packet size "
@@ -1788,9 +1789,9 @@ class ScriptManager:
         fewest blocks able to hold them)
 
         Freeing every old extent before placing anything is safe: each
-        location's Event is already decoded in memory, so its old rom bytes
-        are never read again.  Locations outside `loc_ids` are untouched,
-        their scripts still marked used by
+        location's EventScript is already decoded in memory, so its old rom
+        bytes are never read again.  Locations outside `loc_ids` are
+        untouched, their scripts still marked used by
         basepatch.mark_actual_script_space_used().
         """
         spaceman = self.fsrom.space_manager
@@ -1800,13 +1801,13 @@ class ScriptManager:
         placeable_ids: list[LocID] = []
         for loc_id in loc_ids:
             script = self.get_script(loc_id)
-            raw_bytes = script.get_bytearray()
+            raw_bytes = script.to_packet_bytes()
             if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
                 unplaced.append(loc_id)
                 continue
             if script.modified_strings:
                 self._allocate_and_write_strings(script)
-                raw_bytes = script.get_bytearray()
+                raw_bytes = script.to_packet_bytes()
                 if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
                     unplaced.append(loc_id)
                     continue

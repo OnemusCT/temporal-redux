@@ -2,19 +2,16 @@
 batch placement, and SNES packet-size limit."""
 import pytest
 
+from eventast import CommandNode, EventScript
 from jetsoftime import ctevent
 from jetsoftime.eventcommand import EventCommand
-from jetsoftime.eventfunction import EventFunction
 from jetsoftime.freespace import FreeSpaceError, FSRom, FSWriteType
-from tests.helpers import SNES_ROM_SIZE, build_event, build_rom_with_raw_packets
+from tests.helpers import SNES_ROM_SIZE, build_mem_copy_script, build_rom_with_raw_packets, build_script
 
 
 def _compressed_mem_copy_event(mem_copy_address: int, mem_copy_bytes: list[int] | bytes) -> bytes:
-    startup = EventFunction()
-    startup.add(EventCommand.mem_copy(mem_copy_address, bytearray(mem_copy_bytes)))
-    startup.add(EventCommand.return_cmd())
-    ev = build_event(startup)
-    return bytes(ctevent.compress(ev.get_bytearray()))
+    script, _ = build_mem_copy_script(mem_copy_address, mem_copy_bytes)
+    return bytes(ctevent.compress(script.to_packet_bytes()))
 
 
 def _build_manager(loc_id: int = 0) -> ctevent.ScriptManager:
@@ -34,9 +31,18 @@ def _manager_with_two_scripts(first_body: int, second_body: int) -> ctevent.Scri
     return ctevent.ScriptManager(FSRom(bytes(rom), is_free=False), [])
 
 
-def _mutate_payload_byte(event: ctevent.Event) -> None:
-    """Mutate the last byte of the Mem Copy payload (immediately before the trailing Return)."""
-    event.data[-2] = 0xFF
+def _mutate_payload_byte(script: EventScript) -> None:
+    """Mutate the last byte of the Startup Mem Copy payload."""
+    mc_node = script.get_owned_function(0, 0).body[0]
+    assert isinstance(mc_node, CommandNode)
+    payload = mc_node.command.args[-1]
+    script.patch_mem_copy_bytes(mc_node.node_id, len(payload) - 1, bytes([0xFF]))
+
+
+def _append_noise_mem_copy(script: EventScript, payload: bytes) -> None:
+    """Grow `script` by inserting a valid Mem Copy command carrying `payload`."""
+    f0 = script.get_owned_function(0, 0)
+    script.insert_command(f0, 0, EventCommand.mem_copy(0x7E2603, bytearray(payload)))
 
 
 def test_freshly_loaded_script_is_not_modified():
@@ -67,14 +73,14 @@ def test_write_script_to_rom_clears_the_modified_flag():
 
 def test_discard_script_reverts_to_the_on_rom_bytes():
     manager = _build_manager()
-    event = manager.get_script(0)
-    original_bytes = bytes(event.get_bytearray())
-    _mutate_payload_byte(event)
+    script = manager.get_script(0)
+    original_bytes = bytes(script.to_packet_bytes())
+    _mutate_payload_byte(script)
     assert manager.is_modified(0) is True
 
     manager.discard_script(0)
     assert manager.is_modified(0) is False
-    assert bytes(manager.get_script(0).get_bytearray()) == original_bytes
+    assert bytes(manager.get_script(0).to_packet_bytes()) == original_bytes
 
 
 def test_discard_script_replaces_the_cached_object_not_just_its_bytes():
@@ -104,8 +110,8 @@ def test_write_script_to_rom_falls_back_to_a_full_search_when_the_freed_slot_is_
     manager = _build_manager()
     manager.fsrom.space_manager.mark_block((0x002000, 0x003000), FSWriteType.MARK_FREE)
 
-    event = manager.get_script(0)
-    event.data.extend(bytes(0x0800))  # grow well past the original tiny compressed slot
+    script = manager.get_script(0)
+    _append_noise_mem_copy(script, bytes(0x0800))  # grow well past the original tiny compressed slot
     manager.write_script_to_rom(0)
 
     new_ptr = ctevent.get_loc_event_ptr(manager.fsrom.getbuffer(), 0, manager.event_data_ptr)
@@ -117,7 +123,7 @@ def test_write_script_to_rom_rejects_oversized_snes_packet():
     fsrom = FSRom(bytes(SNES_ROM_SIZE), False)
     mgr = ctevent.ScriptManager(fsrom, [])
     # 0x1700 1-byte Pause commands + 0x20 header exceeds the 0x1700 packet ceiling.
-    mgr.script_dict[0] = build_event([EventCommand.pause(1)] * 0x1700)
+    mgr.script_dict[0] = build_script([EventCommand.pause(1)] * 0x1700)
     mgr.orig_len_dict[0] = 0x10
 
     with pytest.raises(ValueError, match="0x1700"):
@@ -156,8 +162,8 @@ def _strand_scenario() -> ctevent.ScriptManager:
     spaceman.mark_block((0x000100, 0x000300), FSWriteType.MARK_FREE)  # 0x200 (512) bytes
     spaceman.mark_block((0x000800, 0x000900), FSWriteType.MARK_FREE)  # 0x100 (256) bytes
 
-    manager.get_script(0).data.extend(_noise(0x060))  # compresses to ~0x0C8 bytes
-    manager.get_script(1).data.extend(_noise(0x300))  # compresses to ~0x19E bytes
+    _append_noise_mem_copy(manager.get_script(0), _noise(0x060))  # compresses to ~0x0C8 bytes
+    _append_noise_mem_copy(manager.get_script(1), _noise(0x300))  # compresses to ~0x19E bytes
     return manager
 
 
@@ -188,7 +194,7 @@ def test_batch_write_places_scripts_that_a_location_at_a_time_write_strands():
 
 def test_batch_write_reports_what_it_cannot_place_instead_of_raising():
     manager = _manager_with_two_scripts(0x40, 0x40)
-    manager.get_script(0).data.extend(bytes(0x8000))  # far larger than any free space
+    _append_noise_mem_copy(manager.get_script(0), _noise(0x0800))  # far larger than any free space
     manager.get_script(1)
 
     unplaced = manager.write_scripts_to_rom([0, 1])
