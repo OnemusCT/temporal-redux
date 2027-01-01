@@ -1,14 +1,36 @@
-"""Diff engine for comparing event scripts between two backends."""
+"""AST-backed diff engine for comparing EventScripts between two backends."""
 from __future__ import annotations
 
-import difflib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+import difflib
 from enum import Enum, auto
 from typing import Optional
 
-from editorui.commanditem import CommandItem, process_script, _get_function_name
-from jetsoftime.ctevent import Event
-from jetsoftime.eventcommand import EventCommand, Platform, PC_ONLY_OPCODES, CROSS_PLATFORM_INCOMPATIBLE_OPCODES
+from editorui.commanditem import _collect_func_strings, _get_function_name
+import editorui.commandtotext as c2t
+from eventast import (
+    CommandNode,
+    ConditionalNode,
+    EventScript,
+    FUNCTIONS_PER_OBJECT,
+    GotoNode,
+    NodeId,
+    NodeTarget,
+    OwnedFunction,
+    RawConditionalNode,
+    ScriptEndTarget,
+    ScriptLayout,
+    Statement,
+    StatementContainer,
+    materialize_command,
+)
+from jetsoftime.eventcommand import (
+    CROSS_PLATFORM_INCOMPATIBLE_OPCODES,
+    EventCommand,
+    PC_ONLY_OPCODES,
+    Platform,
+)
 
 
 class DiffStatus(Enum):
@@ -59,6 +81,10 @@ class DiffLine:
     right_address: Optional[int] = None
     left_name: str = ""
     right_name: str = ""
+    left_node_id: Optional[NodeId] = None
+    right_node_id: Optional[NodeId] = None
+    left_depth: int = 0
+    right_depth: int = 0
     copy_left_to_right: CopyEligibility = CopyEligibility.ALLOWED
     copy_right_to_left: CopyEligibility = CopyEligibility.ALLOWED
 
@@ -89,38 +115,108 @@ class LocationDiff:
         return all(f.is_identical for f in self.functions)
 
 
+def _freeze_args(args: Sequence) -> tuple:
+    return tuple(
+        bytes(a) if isinstance(a, (bytearray, bytes)) else a
+        for a in args
+    )
+
+
 def _command_signature(cmd: EventCommand) -> tuple:
     """Create a hashable signature for a command (opcode + args)."""
-    args = tuple(
-        bytes(a) if isinstance(a, (bytearray, bytes)) else a
-        for a in cmd.args
-    )
-    return (cmd.command, args)
+    return (cmd.command, _freeze_args(cmd.args))
 
 
-def _flatten_commands(item: CommandItem) -> list[tuple[EventCommand, int, str]]:
-    """Recursively flatten a CommandItem tree into (command, address, name) tuples.
+def _statement_signature(
+    stmt: Statement,
+    depth: int,
+    script: EventScript,
+    layout_cache: list[ScriptLayout | None],
+) -> tuple:
+    """Hashable structural signature for an AST Statement at `depth`.
 
-    This flattens the conditional nesting so the diff operates on a flat
-    sequence of commands in script order.
+    For `ConditionalNode`, the computed trailing `jump_bytes` operand is
+    intentionally excluded so edits inside a conditional body do not flag
+    unchanged enclosing `If` headers as MODIFIED. Including `depth` ensures
+    the flattened pre-order sequence remains in 1-to-1 correspondence with
+    the nested conditional tree.
     """
-    # TODO - figure out how to do this without flattening so it's easier to read diffs
-    result = []
-    for child in item.children:
-        if child.command is not None:
-            result.append((child.command, child.address, child.name))
-        # Recurse into children (conditionals nest their body commands)
-        result.extend(_flatten_commands(child))
-    return result
+    match stmt:
+        case CommandNode(command=cmd):
+            return (depth, False, cmd.command, _freeze_args(cmd.args))
+        case ConditionalNode(condition=cond):
+            # Exclude trailing computed jump_bytes arg
+            cond_args = cond.args[:-1] if cond.args else ()
+            return (depth, True, cond.command, _freeze_args(cond_args))
+        case GotoNode():
+            if layout_cache[0] is None:
+                layout_cache[0] = script.layout()
+            opcode, arg = layout_cache[0].goto_encoded[stmt.node_id]
+            return (depth, False, opcode, (arg,))
+        case RawConditionalNode(condition=cond):
+            if layout_cache[0] is None:
+                layout_cache[0] = script.layout()
+            jump_val = layout_cache[0].raw_cond_jump[stmt.node_id]
+            base_args = cond.args[:-1] if cond.args else ()
+            return (depth, False, cond.command, _freeze_args((*base_args, jump_val)))
+        case _:
+            raise TypeError(f"Unknown Statement type: {type(stmt)!r}")
 
 
-def _diff_command_lists(
-    left_cmds: list[tuple[EventCommand, int, str]],
-    right_cmds: list[tuple[EventCommand, int, str]],
+def _flatten_ast_statements(
+    stmts: list[Statement],
+    depth: int = 0,
+) -> list[tuple[Statement, int]]:
+    """Flatten an AST statement tree into pre-order `(stmt, depth)` pairs."""
+    out: list[tuple[Statement, int]] = []
+    for stmt in stmts:
+        out.append((stmt, depth))
+        if isinstance(stmt, ConditionalNode):
+            out.extend(_flatten_ast_statements(stmt.body, depth + 1))
+    return out
+
+
+@dataclass(slots=True)
+class _FlatEntry:
+    stmt: Statement
+    cmd: EventCommand
+    address: int
+    name: str
+    depth: int
+    sig: tuple
+
+
+def _build_flat_entries(
+    slot: OwnedFunction,
+    script: EventScript,
+    layout: ScriptLayout,
+) -> list[_FlatEntry]:
+    func_strings = _collect_func_strings(slot.body, script.strings)
+    layout_box: list[ScriptLayout | None] = [layout]
+    entries: list[_FlatEntry] = []
+    for stmt, depth in _flatten_ast_statements(slot.body):
+        addr = layout.node_offset[stmt.node_id]
+        cmd = materialize_command(stmt, layout)
+        text = c2t.command_to_text(cmd, addr, func_strings)
+        sig = _statement_signature(stmt, depth, script, layout_box)
+        entries.append(_FlatEntry(
+            stmt=stmt,
+            cmd=cmd,
+            address=addr,
+            name=text,
+            depth=depth,
+            sig=sig,
+        ))
+    return entries
+
+
+def _diff_entries(
+    left_entries: list[_FlatEntry],
+    right_entries: list[_FlatEntry],
 ) -> list[DiffLine]:
-    """Diff two flat command lists using SequenceMatcher."""
-    left_sigs = [_command_signature(cmd) for cmd, _, _ in left_cmds]
-    right_sigs = [_command_signature(cmd) for cmd, _, _ in right_cmds]
+    """Diff two flat AST statement sequences using SequenceMatcher."""
+    left_sigs = [e.sig for e in left_entries]
+    right_sigs = [e.sig for e in right_entries]
 
     matcher = difflib.SequenceMatcher(None, left_sigs, right_sigs)
     lines: list[DiffLine] = []
@@ -128,61 +224,62 @@ def _diff_command_lists(
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
             for i, j in zip(range(i1, i2), range(j1, j2)):
-                l_cmd, l_addr, l_name = left_cmds[i]
-                r_cmd, r_addr, r_name = right_cmds[j]
+                le, re = left_entries[i], right_entries[j]
                 lines.append(DiffLine(
-                    left=l_cmd, right=r_cmd,
+                    left=le.cmd, right=re.cmd,
                     status=DiffStatus.EQUAL,
-                    left_address=l_addr, right_address=r_addr,
-                    left_name=l_name, right_name=r_name,
+                    left_address=le.address, right_address=re.address,
+                    left_name=le.name, right_name=re.name,
+                    left_node_id=le.stmt.node_id, right_node_id=re.stmt.node_id,
+                    left_depth=le.depth, right_depth=re.depth,
                 ))
         elif tag == "replace":
-            # Match up replaced elements one-to-one to keep them visually adjacent.
-            # If one side has more elements than the other, treat the remainder
-            # as simple insertions/deletions.
             left_slice = list(range(i1, i2))
             right_slice = list(range(j1, j2))
             paired = min(len(left_slice), len(right_slice))
             for k in range(paired):
-                l_cmd, l_addr, l_name = left_cmds[left_slice[k]]
-                r_cmd, r_addr, r_name = right_cmds[right_slice[k]]
+                le, re = left_entries[left_slice[k]], right_entries[right_slice[k]]
                 lines.append(DiffLine(
-                    left=l_cmd, right=r_cmd,
+                    left=le.cmd, right=re.cmd,
                     status=DiffStatus.MODIFIED,
-                    left_address=l_addr, right_address=r_addr,
-                    left_name=l_name, right_name=r_name,
+                    left_address=le.address, right_address=re.address,
+                    left_name=le.name, right_name=re.name,
+                    left_node_id=le.stmt.node_id, right_node_id=re.stmt.node_id,
+                    left_depth=le.depth, right_depth=re.depth,
                 ))
-            # Remaining left-only
             for k in range(paired, len(left_slice)):
-                l_cmd, l_addr, l_name = left_cmds[left_slice[k]]
+                le = left_entries[left_slice[k]]
                 lines.append(DiffLine(
-                    left=l_cmd, right=None,
+                    left=le.cmd, right=None,
                     status=DiffStatus.LEFT_ONLY,
-                    left_address=l_addr, left_name=l_name,
+                    left_address=le.address, left_name=le.name,
+                    left_node_id=le.stmt.node_id, left_depth=le.depth,
                 ))
-            # Remaining right-only
             for k in range(paired, len(right_slice)):
-                r_cmd, r_addr, r_name = right_cmds[right_slice[k]]
+                re = right_entries[right_slice[k]]
                 lines.append(DiffLine(
-                    left=None, right=r_cmd,
+                    left=None, right=re.cmd,
                     status=DiffStatus.RIGHT_ONLY,
-                    right_address=r_addr, right_name=r_name,
+                    right_address=re.address, right_name=re.name,
+                    right_node_id=re.stmt.node_id, right_depth=re.depth,
                 ))
         elif tag == "delete":
             for i in range(i1, i2):
-                l_cmd, l_addr, l_name = left_cmds[i]
+                le = left_entries[i]
                 lines.append(DiffLine(
-                    left=l_cmd, right=None,
+                    left=le.cmd, right=None,
                     status=DiffStatus.LEFT_ONLY,
-                    left_address=l_addr, left_name=l_name,
+                    left_address=le.address, left_name=le.name,
+                    left_node_id=le.stmt.node_id, left_depth=le.depth,
                 ))
         elif tag == "insert":
             for j in range(j1, j2):
-                r_cmd, r_addr, r_name = right_cmds[j]
+                re = right_entries[j]
                 lines.append(DiffLine(
-                    left=None, right=r_cmd,
+                    left=None, right=re.cmd,
                     status=DiffStatus.RIGHT_ONLY,
-                    right_address=r_addr, right_name=r_name,
+                    right_address=re.address, right_name=re.name,
+                    right_node_id=re.stmt.node_id, right_depth=re.depth,
                 ))
 
     return lines
@@ -212,20 +309,6 @@ def _apply_copy_eligibility(
             line.copy_right_to_left = CopyEligibility.ALLOWED
 
 
-def _extract_object_functions(
-    items: list[CommandItem], obj_idx: int
-) -> dict[int, CommandItem]:
-    """Extract a mapping of function IDs to CommandItems for a given object."""
-    funcs: dict[int, CommandItem] = {}
-    obj = items[obj_idx] if obj_idx < len(items) else None
-    if obj is not None:
-        for func_item in obj.children:
-            func_id = getattr(func_item, "func_id", None)
-            if func_id is not None:
-                funcs[func_id] = func_item
-    return funcs
-
-
 def eligibility_reason(eligibility: CopyEligibility) -> str:
     """Human-readable explanation for a blocked copy."""
     if eligibility == CopyEligibility.BLOCKED_PC_ONLY:
@@ -238,96 +321,295 @@ def eligibility_reason(eligibility: CopyEligibility) -> str:
 
 
 def compute_location_identical(
-    left_event: Event,
-    right_event: Event,
+    left_script: EventScript,
+    right_script: EventScript,
 ) -> bool:
-    """Fast check: are two Events' scripts identical command-by-command?
+    """Fast check: are two EventScripts identical structurally and command-by-command?
 
-    Cheaper than compute_location_diff \u2014 builds no DiffLine objects and
-    short-circuits on the first mismatch.
+    Walks `OwnedFunction` ASTs directly with zero `command_to_text()` formatting
+    and short-circuits on the first mismatch. Ignores computed `jump_bytes` on
+    `ConditionalNode`s (while preserving nesting depth) so it agrees exactly
+    with `compute_location_diff(...).is_identical`.
     """
-    left_items = process_script(left_event)
-    right_items = process_script(right_event)
+    if left_script.is_corrupt or right_script.is_corrupt:
+        return (
+            left_script.is_corrupt == right_script.is_corrupt
+            and left_script.raw_passthrough == right_script.raw_passthrough
+        )
 
-    if left_event.num_objects != right_event.num_objects:
+    if len(left_script.objects) != len(right_script.objects):
         return False
 
-    for obj_idx in range(left_event.num_objects):
-        left_funcs = _extract_object_functions(left_items, obj_idx)
-        right_funcs = _extract_object_functions(right_items, obj_idx)
+    left_layout_box: list[ScriptLayout | None] = [None]
+    right_layout_box: list[ScriptLayout | None] = [None]
 
-        if set(left_funcs.keys()) != set(right_funcs.keys()):
-            return False
-
-        for func_id in left_funcs:
-            left_cmds = _flatten_commands(left_funcs[func_id])
-            right_cmds = _flatten_commands(right_funcs[func_id])
-
-            if len(left_cmds) != len(right_cmds):
+    for left_obj, right_obj in zip(left_script.objects, right_script.objects):
+        for func_id in range(FUNCTIONS_PER_OBJECT):
+            left_slot = left_obj.slots[func_id]
+            right_slot = right_obj.slots[func_id]
+            left_owned = isinstance(left_slot, OwnedFunction)
+            right_owned = isinstance(right_slot, OwnedFunction)
+            if left_owned != right_owned:
                 return False
-            for (l_cmd, _, _), (r_cmd, _, _) in zip(left_cmds, right_cmds):
-                if _command_signature(l_cmd) != _command_signature(r_cmd):
+            if not left_owned:
+                continue
+
+            left_flat = _flatten_ast_statements(left_slot.body)
+            right_flat = _flatten_ast_statements(right_slot.body)
+            if len(left_flat) != len(right_flat):
+                return False
+            for (l_stmt, l_depth), (r_stmt, r_depth) in zip(left_flat, right_flat):
+                l_sig = _statement_signature(l_stmt, l_depth, left_script, left_layout_box)
+                r_sig = _statement_signature(r_stmt, r_depth, right_script, right_layout_box)
+                if l_sig != r_sig:
                     return False
 
     return True
 
 
 def compute_location_diff(
-    left_event: Event,
-    right_event: Event,
+    left_script: EventScript,
+    right_script: EventScript,
     location_id: int,
     left_read_only: bool = False,
     right_read_only: bool = False,
 ) -> LocationDiff:
-    """Compute a command-level diff between two Events for the same location.
+    """Compute a command-level diff between two EventScripts for the same location.
 
     Each object's 16 function slots are compared independently. Objects that
-    exist only on one side produce entirely one-sided diff lines.
-
-    Copy eligibility is computed from each Event's platform and the read-only
-    flags of the backends.
+    exist only on one side produce entirely one-sided diff lines. Computed
+    `jump_bytes` on `ConditionalNode`s are ignored so body edits do not flag
+    unchanged enclosing conditional headers as MODIFIED.
     """
-    left_items = process_script(left_event)
-    right_items = process_script(right_event)
+    left_objs = [] if left_script.is_corrupt else left_script.objects
+    right_objs = [] if right_script.is_corrupt else right_script.objects
 
-    max_objects = max(left_event.num_objects, right_event.num_objects)
+    left_layout = left_script.layout() if left_objs else None
+    right_layout = right_script.layout() if right_objs else None
+
+    max_objects = max(len(left_objs), len(right_objs))
     functions: list[FunctionDiff] = []
 
     for obj_idx in range(max_objects):
-        left_funcs = _extract_object_functions(left_items, obj_idx)
-        right_funcs = _extract_object_functions(right_items, obj_idx)
+        left_obj = left_objs[obj_idx] if obj_idx < len(left_objs) else None
+        right_obj = right_objs[obj_idx] if obj_idx < len(right_objs) else None
 
-        all_func_ids = sorted(set(left_funcs.keys()) | set(right_funcs.keys()))
+        for func_id in range(FUNCTIONS_PER_OBJECT):
+            left_slot = left_obj.slots[func_id] if left_obj is not None else None
+            right_slot = right_obj.slots[func_id] if right_obj is not None else None
 
-        for func_id in all_func_ids:
-            left_func = left_funcs.get(func_id)
-            right_func = right_funcs.get(func_id)
+            left_entries = (
+                _build_flat_entries(left_slot, left_script, left_layout)
+                if isinstance(left_slot, OwnedFunction) and left_layout is not None
+                else []
+            )
+            right_entries = (
+                _build_flat_entries(right_slot, right_script, right_layout)
+                if isinstance(right_slot, OwnedFunction) and right_layout is not None
+                else []
+            )
 
-            left_cmds = _flatten_commands(left_func) if left_func else []
-            right_cmds = _flatten_commands(right_func) if right_func else []
-
-            # Skip functions empty on both sides
-            if not left_cmds and not right_cmds:
+            # Skip functions empty/unowned on both sides
+            if not left_entries and not right_entries:
                 continue
 
-            diff_lines = _diff_command_lists(left_cmds, right_cmds)
+            diff_lines = _diff_entries(left_entries, right_entries)
             _apply_copy_eligibility(
                 diff_lines,
-                left_event.platform, right_event.platform,
+                left_script.platform, right_script.platform,
                 left_read_only, right_read_only,
             )
 
-            func_diff = FunctionDiff(
+            functions.append(FunctionDiff(
                 object_index=obj_idx,
                 function_index=func_id,
                 function_name=_get_function_name(func_id),
                 lines=diff_lines,
-            )
-            functions.append(func_diff)
+            ))
 
     return LocationDiff(
         location_id=location_id,
         functions=functions,
-        left_num_objects=left_event.num_objects,
-        right_num_objects=right_event.num_objects,
+        left_num_objects=left_script.num_objects,
+        right_num_objects=right_script.num_objects,
     )
+
+
+def _find_insertion_slot(
+    func_diff: FunctionDiff,
+    line_index: int,
+    src_depth: int,
+    target_script: EventScript,
+    *,
+    left_to_right: bool,
+    inserted_nodes: dict[int, tuple[NodeId, int]],
+) -> tuple[StatementContainer, int, int]:
+    """Resolve `(dest_container, dest_index, actual_depth)` for inserting a
+    one-sided command into `target_script`.
+
+    Walks backwards through `func_diff.lines` to find the nearest preceding
+    surviving node in `target_script` (either pre-existing or inserted earlier
+    in this batch) and uses relative nesting depth to place the new statement
+    inside a preceding `ConditionalNode`, as a sibling, or outside enclosing
+    conditionals.
+    """
+    obj_idx = func_diff.object_index
+    func_id = func_diff.function_index
+    if not (0 <= obj_idx < len(target_script.objects)):
+        raise ValueError(f"Target Object {obj_idx:02X} does not exist.")
+
+    slot = target_script.objects[obj_idx].slots[func_id]
+    if not isinstance(slot, OwnedFunction):
+        slot = OwnedFunction(body=[])
+        target_script.objects[obj_idx].slots[func_id] = slot
+        target_script.mark_dirty()
+
+    for prev_idx_in_diff in range(line_index - 1, -1, -1):
+        prev_dl = func_diff.lines[prev_idx_in_diff]
+        prev_info = inserted_nodes.get(id(prev_dl))
+        if prev_info is not None:
+            prev_nid, prev_depth = prev_info
+        else:
+            prev_nid = prev_dl.right_node_id if left_to_right else prev_dl.left_node_id
+            prev_depth = prev_dl.right_depth if left_to_right else prev_dl.left_depth
+        if prev_nid is None:
+            continue
+        try:
+            prev_container, idx_in_container, prev_node = target_script.find_node(prev_nid)
+        except KeyError:
+            # Preceding node was deleted earlier in this batch; keep walking back.
+            continue
+
+        if isinstance(prev_node, ConditionalNode) and src_depth > prev_depth:
+            return (prev_node, 0, prev_depth + 1)
+
+        if src_depth < prev_depth:
+            cur_container: StatementContainer = prev_container
+            cur_idx = idx_in_container
+            cur_depth = prev_depth
+            while cur_depth > src_depth and isinstance(cur_container, ConditionalNode):
+                cur_container, cur_idx, _ = target_script.find_node(cur_container.node_id)
+                cur_depth -= 1
+            return (cur_container, cur_idx + 1, cur_depth)
+
+        return (prev_container, idx_in_container + 1, prev_depth)
+
+    return (slot, 0, 0)
+
+
+def copy_diff_lines(
+    diff: LocationDiff,
+    lines: Sequence[DiffLine],
+    source_script: EventScript,
+    target_script: EventScript,
+    *,
+    left_to_right: bool,
+) -> None:
+    """Apply a batch of selected `DiffLine` copies to `target_script` atomically.
+
+    Runs inside `with target_script.transaction():` so any `CompileError`
+    (e.g. `JumpRangeError`, `EmptyFunctionError`) rolls back the entire batch.
+    Handles modifications (preserving `NodeId`s and backward/forward `Goto`s),
+    one-sided insertions (respecting conditional nesting and multi-line new
+    conditional blocks), one-sided deletions, and symbolic `Goto` target
+    remapping onto aligned or co-copied statements.
+    """
+    if not lines:
+        return
+
+    line_locations: dict[int, tuple[int, int, FunctionDiff]] = {}
+    src_to_tgt_nid: dict[NodeId, NodeId] = {}
+    for f_pos, fd in enumerate(diff.functions):
+        for l_pos, dl in enumerate(fd.lines):
+            line_locations[id(dl)] = (f_pos, l_pos, fd)
+            if dl.left_node_id is not None and dl.right_node_id is not None:
+                if left_to_right:
+                    src_to_tgt_nid[dl.left_node_id] = dl.right_node_id
+                else:
+                    src_to_tgt_nid[dl.right_node_id] = dl.left_node_id
+
+    ordered_entries: list[tuple[int, int, FunctionDiff, DiffLine]] = []
+    for dl in lines:
+        loc = line_locations.get(id(dl))
+        if loc is not None:
+            f_pos, l_pos, fd = loc
+            ordered_entries.append((f_pos, l_pos, fd, dl))
+    ordered_entries.sort(key=lambda item: (item[0], item[1]))
+
+    if not ordered_entries:
+        return
+
+    with target_script.transaction():
+        inserted_nodes: dict[int, tuple[NodeId, int]] = {}
+        copied_gotos: list[tuple[NodeId, NodeId]] = []
+
+        for _, l_pos, fd, dl in ordered_entries:
+            if dl.status == DiffStatus.EQUAL:
+                continue
+
+            if left_to_right:
+                src_cmd = dl.left
+                src_nid = dl.left_node_id
+                src_depth = dl.left_depth
+                tgt_nid = dl.right_node_id
+                is_insert = dl.status == DiffStatus.LEFT_ONLY
+                is_delete = dl.status == DiffStatus.RIGHT_ONLY
+            else:
+                src_cmd = dl.right
+                src_nid = dl.right_node_id
+                src_depth = dl.right_depth
+                tgt_nid = dl.left_node_id
+                is_insert = dl.status == DiffStatus.RIGHT_ONLY
+                is_delete = dl.status == DiffStatus.LEFT_ONLY
+
+            if dl.status == DiffStatus.MODIFIED:
+                if tgt_nid is None or src_cmd is None:
+                    continue
+                replaced = target_script.replace_statement(tgt_nid, src_cmd)
+                if isinstance(replaced, GotoNode) and src_nid is not None:
+                    copied_gotos.append((replaced.node_id, src_nid))
+
+            elif is_insert:
+                if src_cmd is None:
+                    continue
+                dest_container, dest_index, actual_depth = _find_insertion_slot(
+                    fd,
+                    l_pos,
+                    src_depth,
+                    target_script,
+                    left_to_right=left_to_right,
+                    inserted_nodes=inserted_nodes,
+                )
+                inserted = target_script.insert_command(dest_container, dest_index, src_cmd)
+                inserted_nodes[id(dl)] = (inserted.node_id, actual_depth)
+                if src_nid is not None:
+                    src_to_tgt_nid[src_nid] = inserted.node_id
+                    if isinstance(inserted, GotoNode):
+                        copied_gotos.append((inserted.node_id, src_nid))
+
+            elif is_delete:
+                if tgt_nid is not None:
+                    target_script.delete_nodes([tgt_nid])
+
+        # Remap copied GotoNodes whose source target aligns with a target-side
+        # node (either an existing EQUAL/MODIFIED line or a co-copied node).
+        for tgt_goto_nid, src_goto_nid in copied_gotos:
+            try:
+                src_stmt = source_script.get_node(src_goto_nid)
+                tgt_stmt = target_script.get_node(tgt_goto_nid)
+            except KeyError:
+                continue
+            if not (isinstance(src_stmt, GotoNode) and isinstance(tgt_stmt, GotoNode)):
+                continue
+            if isinstance(src_stmt.target, NodeTarget):
+                mapped_tgt = src_to_tgt_nid.get(src_stmt.target.node_id)
+                if mapped_tgt is not None:
+                    try:
+                        target_script.get_node(mapped_tgt)
+                    except KeyError:
+                        continue
+                    tgt_stmt.target = NodeTarget(mapped_tgt)
+                    target_script.mark_dirty()
+            elif isinstance(src_stmt.target, ScriptEndTarget):
+                tgt_stmt.target = ScriptEndTarget()
+                target_script.mark_dirty()

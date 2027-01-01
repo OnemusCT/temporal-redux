@@ -15,15 +15,24 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QModelIndex, QPersistentModelIndex, QPoint, pyqtSlot
 from PyQt6.QtGui import QShortcut, QKeySequence
 
+from eventast import (
+    CompileError,
+    ConditionalNode,
+    EmptySlot,
+    FunctionLink,
+    MAX_PC_OBJECTS,
+    MAX_SNES_OBJECTS,
+    ObjectLimitError,
+    OwnedFunction,
+)
 from gamebackend import GameBackend, SnesBackend
 from pcbackend import PcBackend
-from jetsoftime.eventcommand import EventCommand, event_commands
-from jetsoftime.eventfunction import EventFunction as EF
+from jetsoftime.eventcommand import EventCommand, Platform, event_commands
 from editorui.commandgroups import event_command_groupings, EventCommandType, EventCommandSubtype
 import editorui.commandmenus as cm
 from editorui.commanditemmodel import CommandModel
 from editorui.commandtreeview import CommandTreeView
-from editorui.commanditem import CommandItem, process_script
+from editorui.commanditem import CommandItem
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
 from editorui.menus.UnassignedMenu import UnassignedMenu
 from editorui.activitylog import ActivityLog
@@ -45,11 +54,11 @@ class _LinkTargetDialog(QDialog):
         self._list = QListWidget()
         self._targets: list[tuple[int, int]] = []
 
-        for obj_id in range(script.num_objects):
-            for func_id in range(16):
+        for obj_id, obj in enumerate(script.objects):
+            for func_id, slot in enumerate(obj.slots):
                 if (obj_id, func_id) == (source_obj_id, source_func_id):
                     continue
-                if not script._function_is_real(obj_id, func_id):
+                if not isinstance(slot, OwnedFunction):
                     continue
                 label = f"Obj {obj_id:02X} {_get_function_name(func_id)}"
                 self._list.addItem(label)
@@ -315,22 +324,8 @@ class EventViewer(QMainWindow):
         self._save_location(self.location_selector.currentData())
 
     def _save_location(self, location_id: int, dest: Optional[Path] = None) -> bool:
-        """Write location_id's script into the rom and to disk. Returns
-        whether the save actually happened -- False if the tree/script
-        consistency check or write failed, in which case nothing was written."""
-        is_match, discrepancies = self.compare_tree_with_script(location_id)
-        if not is_match:
-            print("Tree discrepancies found:")
-            for d in discrepancies:
-                print(f"- {d}")
-            print("Save cancelled")
-            QMessageBox.warning(
-                self,
-                "Save Cancelled",
-                "Tree view does not match script data; save cancelled.\n"
-                + "\n".join(discrepancies[:10]),
-            )
-            return False
+        """Write location_id's script into the backend and save to disk.
+        Returns whether the save succeeded."""
         target_path = dest if dest is not None else self.state.file
         try:
             self.state.backend.write_script(location_id)
@@ -405,8 +400,11 @@ class EventViewer(QMainWindow):
         selected_indexes = self._selected_col0_indexes()
         if not selected_indexes:
             return
-            
-        self._clipboard_data = self.model.cut_items(selected_indexes)
+
+        try:
+            self._clipboard_data = self.model.cut_items(selected_indexes)
+        except CompileError as e:
+            self.command_label.setText(str(e))
 
     def on_paste(self):
         """Handle Paste menu action"""
@@ -483,20 +481,17 @@ class EventViewer(QMainWindow):
         """Append a new object with an editable Startup/Idle function."""
         loc_id = self.location_selector.currentData()
         script = self.state.backend.get_script(loc_id)
-        if script.num_objects >= 0x40:
-            self.command_label.setText("Error: cannot have more than 0x40 objects")
+        max_objects = MAX_SNES_OBJECTS if script.platform == Platform.SNES else MAX_PC_OBJECTS
+        try:
+            new_obj_idx = self.model.append_object()
+        except ObjectLimitError:
+            self.command_label.setText(f"Error: cannot have more than 0x{max_objects:02X} objects")
             return
-        new_obj_id = script.append_empty_object()
-        # Give Startup/Idle a Return command so the object has real bytecode
-        # instead of being treated as an unresolved link.
-        script.set_function_new(
-            new_obj_id, 0, EF.from_bytearray(bytearray([0x00]), script.platform)
-        )
-        self.model.change_location(loc_id)
+        except CompileError as e:
+            self.command_label.setText(str(e))
+            return
         self.tree.expandAll()
-        last_row = self.model.rowCount(QModelIndex()) - 1
-        if last_row >= 0:
-            self.tree.setCurrentIndex(self.model.index(last_row, 0, QModelIndex()))
+        self.tree.setCurrentIndex(self.model.index(new_obj_idx, 0, QModelIndex()))
 
     def on_new_command_pressed(self):
         """Insert a Return command into the selected function or after the selected command."""
@@ -514,21 +509,14 @@ class EventViewer(QMainWindow):
         func_item = current_item
         if func_item.is_link or func_item.is_section_label:
             return
-        object_item = func_item.parent
-        if object_item is None or object_item.parent is None:
+        if func_item.func_id is None:
             return
-        func_id = getattr(func_item, 'func_id', None)
-        if func_id is None:
-            return
-
-        obj_id = self.model._root_item.children.index(object_item)
-
-        loc_id = self.location_selector.currentData()
-        script = self.state.backend.get_script(loc_id)
-        address = script.get_function_start(obj_id, func_id)
 
         return_cmd = event_commands[0].copy()
-        self.model.insert_command(current_index, 0, return_cmd, address)
+        try:
+            self.model.insert_command(current_index, 0, return_cmd)
+        except CompileError as e:
+            self.command_label.setText(str(e))
 
     def setup_command_buttons(self):
         """Create and configure the command manipulation buttons"""
@@ -560,7 +548,10 @@ class EventViewer(QMainWindow):
         if not selected_rows:
             return
 
-        self.model.cut_items(selected_rows)
+        try:
+            self.model.delete_items(selected_rows)
+        except CompileError as e:
+            self.command_label.setText(str(e))
             
     def on_insert_pressed(self):
         """Insert a new command after the currently selected one"""
@@ -582,21 +573,19 @@ class EventViewer(QMainWindow):
         # Create default command (Return - 0x00)
         default_command = event_commands[0].copy()
         
-        # Calculate address for new command
-        current_addr = current_item.address if current_item.address is not None else 0
-        new_addr = current_addr + len(current_item.command)
-        
         # Inserting on a conditional inserts as its first child (consistent
         # across empty and non-empty conditionals, and matching paste/drop).
-        if current_item.command.command in EventCommand.conditional_commands:
+        if isinstance(current_item.ast_node, ConditionalNode):
             parent_index = current_index
             insert_pos = 0
         else:
             parent_index = self.model.parent(current_index)
             insert_pos = parent_item.children.index(current_item) + 1
         
-        # Insert the new command
-        self.model.insert_command(parent_index, insert_pos, default_command, new_addr)
+        try:
+            self.model.insert_command(parent_index, insert_pos, default_command)
+        except CompileError as e:
+            self.command_label.setText(str(e))
 
     def _create_tree_with_search(self) -> QWidget:
         container = QWidget()
@@ -835,7 +824,7 @@ class EventViewer(QMainWindow):
             is_function_node = (
                 item.parent is not None
                 and item.parent.parent is not None
-                and hasattr(item, 'func_id')
+                and item.func_id is not None
                 and not item.is_link
             )
             self.update_button.setEnabled(False)
@@ -959,7 +948,9 @@ class EventViewer(QMainWindow):
             obj_id = self.model._root_item.children.index(item)
             loc_id = self.location_selector.currentData()
             script = self.state.backend.get_script(loc_id)
-            has_empty_arb = any(script._function_is_empty(obj_id, f) for f in range(3, 16))
+            has_empty_arb = any(
+                isinstance(script.get_slot(obj_id, f), EmptySlot) for f in range(3, 16)
+            )
             if has_empty_arb:
                 act = menu.addAction("Add Function")
                 act.triggered.connect(
@@ -969,9 +960,10 @@ class EventViewer(QMainWindow):
         if is_function_node:
             object_item = item.parent
             obj_id = self.model._root_item.children.index(object_item)
-            func_id = getattr(item, 'func_id', None)
+            func_id = item.func_id
             loc_id = self.location_selector.currentData()
             script = self.state.backend.get_script(loc_id)
+            slot = script.get_slot(obj_id, func_id) if func_id is not None else None
             if func_id is not None and func_id >= 3:
                 act = menu.addAction("Remove Function")
                 act.triggered.connect(
@@ -983,7 +975,7 @@ class EventViewer(QMainWindow):
                     lambda checked, oid=obj_id, fid=func_id: self.on_init_function_pressed(oid, fid)
                 )
             if func_id is not None and item.is_link and func_id != 0 and (
-                item.link_target is not None or script._function_is_linked(obj_id, func_id)
+                item.link_target is not None or isinstance(slot, FunctionLink)
             ):
                 act = menu.addAction("Break Link")
                 act.triggered.connect(
@@ -1078,9 +1070,7 @@ class EventViewer(QMainWindow):
                 string_idx = new_command.args[0]
                 try:
                     self.state.backend.modify_string(loc_id, string_idx, modified_str)
-                    expanded = self._save_expansion_state()
-                    self.model.change_location(loc_id)
-                    self._restore_expansion_state(expanded)
+                    self.model.refresh_from_backend()
                 except Exception as e:
                     print(f"String update failed: {e}")
 
@@ -1088,6 +1078,8 @@ class EventViewer(QMainWindow):
             if updated_idx.isValid() and updated_idx.internalPointer().command is not None:
                 self._update_command_label(updated_idx.internalPointer().command)
             self.tree.viewport().update()
+        except CompileError as e:
+            self.command_label.setText(str(e))
         except Exception as e:
             print(e)
 
@@ -1127,32 +1119,6 @@ class EventViewer(QMainWindow):
                 current_addr = item.address
         self.command_menu.set_address(current_addr)
 
-    def _save_expansion_state(self) -> list[list[int]]:
-        """Return row-path lists for every currently expanded tree node."""
-        paths: list[list[int]] = []
-
-        def recurse(parent: QModelIndex, path: list[int]) -> None:
-            for row in range(self.model.rowCount(parent)):
-                idx = self.model.index(row, 0, parent)
-                child_path = path + [row]
-                if self.tree.isExpanded(idx):
-                    paths.append(child_path)
-                recurse(idx, child_path)
-
-        recurse(QModelIndex(), [])
-        return paths
-
-    def _restore_expansion_state(self, paths: list[list[int]]) -> None:
-        """Re-expand nodes identified by their row paths."""
-        for path in paths:
-            idx = QModelIndex()
-            for row in path:
-                idx = self.model.index(row, 0, idx)
-                if not idx.isValid():
-                    break
-            else:
-                self.tree.setExpanded(idx, True)
-
     def update_command_menu(self, new_menu: BaseCommandMenu):
         """Update the command menu widget"""
         old_widget = self.command_menu_widget
@@ -1164,98 +1130,6 @@ class EventViewer(QMainWindow):
         self.command_menu_widget = self.command_menu.command_widget()
         self.command_layout.insertWidget(3, self.command_menu_widget)
 
-    def _compare_items(self, current_items: list[CommandItem], 
-                    processed_items: list[CommandItem], 
-                    path: list[str],
-                    discrepancies: list[str]) -> bool:
-        """
-        Recursively compare two lists of CommandItems.
-        
-        Args:
-            current_items: List of CommandItems from the current tree view
-            processed_items: List of CommandItems from the processed script
-            path: Current path in the tree for error reporting
-            discrepancies: List to collect discrepancy descriptions
-            
-        Returns:
-            bool: True if the items match, False otherwise
-        """
-        if len(current_items) != len(processed_items):
-            discrepancies.append(
-                f"Length mismatch at {' > '.join(path)}: "
-                f"expected {len(processed_items)}, got {len(current_items)}"
-            )
-            return False
-        
-        is_match = True
-        for i, (current, processed) in enumerate(zip(current_items, processed_items)):
-            current_path = path + [current.name]
-            #print("Curr: {} Expected: {}".format(current.command, processed.command))
-            # Compare basic properties
-            if current.name != processed.name:
-                discrepancies.append(
-                    f"Name mismatch at {' > '.join(current_path)}: "
-                    f"expected '{processed.name}', got '{current.name}'"
-                )
-                is_match = False
-                
-            if current.command != processed.command:
-                discrepancies.append(
-                    f"Command mismatch at {' > '.join(current_path)}: "
-                    f"expected {processed.command}, got {current.command}"
-                )
-                is_match = False
-                
-            if current.address != processed.address:
-                exp_addr = f"0x{processed.address:02X}" if processed.address is not None else "None"
-                got_addr = f"0x{current.address:02X}" if current.address is not None else "None"
-                discrepancies.append(
-                    f"Address mismatch at {' > '.join(current_path)}: "
-                    f"expected {exp_addr}, got {got_addr}"
-                )
-                is_match = False
-                return False
-            
-            # Recursively compare children
-            if not self._compare_items(
-                current.children, 
-                processed.children, 
-                current_path,
-                discrepancies
-            ):
-                is_match = False
-        
-        return is_match
-
-    def compare_tree_with_script(self, location_id: Optional[int] = None) -> tuple[bool, list[str]]:
-        """
-        Compare the current tree view state with the processed script data.
-
-        location_id defaults to the location currently selected in the combo
-        box. Callers checking a location other than the one currently on screen
-        e.g. the one being navigated away from, while the combo box has already
-        moved on to the new selection
-
-        Returns:
-            tuple[bool, list[str]]: A tuple containing:
-                - bool: True if trees match, False otherwise
-                - list[str]: List of discrepancy descriptions if trees don't match
-        """
-        current_tree_root = self.model._root_item
-        if location_id is None:
-            location_id = self.location_selector.currentData()
-
-        processed_items = process_script(self.state.backend.get_script(location_id))
-
-        discrepancies = []
-        is_match = self._compare_items(current_tree_root.children, processed_items, [], discrepancies)
-
-        if not is_match:
-            import traceback
-            trigger = "".join(traceback.format_stack(limit=4)[:-1]).strip()
-            self._log.log_tree_discrepancy(location_id, discrepancies, trigger)
-
-        return is_match, discrepancies
 
 def main():
     app = QApplication(sys.argv)

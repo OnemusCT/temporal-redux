@@ -16,11 +16,17 @@ from editorui.menus.GotoMenu import GotoMenu
 from editorui.menus.TextboxMenu import TextboxMenu
 from editorui.menus.UnassignedMenu import UnassignedMenu
 from editorui.unsavedchanges import UnsavedChangesChoice
-from jetsoftime.ctevent import Event
+from eventast import (
+    EmptySlot,
+    EventScript,
+    FunctionLink,
+    OwnedFunction,
+    RawOffsetLinkTarget,
+)
 from jetsoftime.ctstrings import CTString
 from jetsoftime.eventcommand import EventCommand, Operation
 import temporalredux
-from tests.helpers import build_event, make_viewer
+from tests.helpers import build_script, make_viewer
 
 
 def _f0(win: temporalredux.EventViewer) -> QModelIndex:
@@ -33,7 +39,7 @@ def _f0(win: temporalredux.EventViewer) -> QModelIndex:
 
 class TestUnsavedChangesGuards:
     def test_switching_with_no_edits_does_not_prompt(self, qtbot, monkeypatch):
-        win, _, _ = make_viewer(qtbot, {0: Event(), 1: Event()})
+        win, _, _ = make_viewer(qtbot, {0: EventScript(), 1: EventScript()})
 
         def _fail(*_a, **_k):
             raise AssertionError("prompt_unsaved_changes should not be called with no pending edits")
@@ -54,7 +60,7 @@ class TestUnsavedChangesGuards:
     def test_switching_with_pending_edits_handles_choice(
         self, qtbot, monkeypatch, choice, expected_loc, expected_written, expected_discarded, expected_saved
     ):
-        win, backend, _ = make_viewer(qtbot, {0: Event(), 1: Event()})
+        win, backend, _ = make_viewer(qtbot, {0: EventScript(), 1: EventScript()})
         monkeypatch.setattr(temporalredux, 'prompt_unsaved_changes', lambda *a, **k: choice)
         backend.modified_locations.add(0)
 
@@ -67,7 +73,7 @@ class TestUnsavedChangesGuards:
         assert backend.saved_paths == ([win.state.file] if expected_saved else [])
 
     def test_read_only_backend_never_prompts(self, qtbot, monkeypatch):
-        win, backend, _ = make_viewer(qtbot, {0: Event(), 1: Event()}, read_only=True)
+        win, backend, _ = make_viewer(qtbot, {0: EventScript(), 1: EventScript()}, read_only=True)
 
         def _fail(*_a, **_k):
             raise AssertionError("prompt_unsaved_changes should not fire for a read-only backend")
@@ -78,7 +84,7 @@ class TestUnsavedChangesGuards:
         assert win._active_location_id == 1
 
     def test_close_event_prompts_unsaved_changes_and_cancel_ignores_close(self, qtbot, monkeypatch):
-        ev = build_event([EventCommand.return_cmd()])
+        ev = build_script([EventCommand.return_cmd()])
         win, backend, _ = make_viewer(qtbot, {0: ev})
         backend.modified_locations.add(0)
 
@@ -95,7 +101,7 @@ class TestUnsavedChangesGuards:
         assert backend.written_locations == [0]
 
     def test_on_open_prompts_unsaved_changes_and_cancel_aborts(self, qtbot, monkeypatch):
-        ev = build_event([EventCommand.return_cmd()])
+        ev = build_script([EventCommand.return_cmd()])
         win, backend, _ = make_viewer(qtbot, {0: ev})
         backend.modified_locations.add(0)
 
@@ -114,7 +120,7 @@ class TestUnsavedChangesGuards:
 
 class TestSelectionAndMenus:
     def test_selection_states_empty_and_multi(self, qtbot):
-        ev = build_event([EventCommand.script_speed(1), EventCommand.pause(1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.script_speed(1), EventCommand.pause(1), EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         f0 = _f0(win)
 
@@ -138,7 +144,7 @@ class TestSelectionAndMenus:
         assert "Multiple commands selected:" in win.command_label.text()
 
     def test_selecting_non_command_after_command_disables_update_and_insert(self, qtbot):
-        ev = build_event([EventCommand.pause(1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.pause(1), EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         obj0 = win.model.index(0, 0, QModelIndex())
         f0 = win.model.index(0, 0, obj0)
@@ -158,7 +164,7 @@ class TestSelectionAndMenus:
         assert win.delete_button.isEnabled()
 
     def test_group_dropdown_unassigned_and_unknown_switch_to_unassigned_menu(self, qtbot):
-        ev = build_event([EventCommand.pause(1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.pause(1), EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         win.tree.setCurrentIndex(win.model.index(0, 0, _f0(win)))
         assert not isinstance(win.command_menu, UnassignedMenu)
@@ -178,7 +184,7 @@ class TestSelectionAndMenus:
     def test_selecting_commands_does_not_leak_subgroup_connections(self, qtbot):
         c_pause = EventCommand.pause(1)
         c_cmp = EventCommand.if_mem_op_value(0x7F0200, 0, 1, 1, 1)
-        ev = build_event([c_pause, c_cmp, EventCommand.return_cmd()])
+        ev = build_script([c_pause, c_cmp, EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         f0 = _f0(win)
 
@@ -202,7 +208,7 @@ class TestSelectionAndMenus:
         assert type(win.command_menu).__name__ == "CheckDrawnMenu"
 
     def test_update_command_menu_places_widget_below_subgroup_selector(self, qtbot):
-        ev = build_event([EventCommand.pause(1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.pause(1), EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         win.tree.setCurrentIndex(win.model.index(0, 0, _f0(win)))
 
@@ -212,7 +218,7 @@ class TestSelectionAndMenus:
 
     def test_switching_dropdown_to_goto_sets_current_command_address(self, qtbot):
         c0, c1, c2 = EventCommand.script_speed(1), EventCommand.pause(1), EventCommand.return_cmd()
-        ev = build_event([c0, c1, c2])
+        ev = build_script([c0, c1, c2])
         win, _, _ = make_viewer(qtbot, ev)
         win.tree.setCurrentIndex(win.model.index(1, 0, _f0(win)))  # select c1
 
@@ -220,25 +226,25 @@ class TestSelectionAndMenus:
         assert goto_grp != -1
         win.command_group_selector.setCurrentIndex(goto_grp)
 
-        expected_addr = ev.get_function_start(0, 0) + len(c0)
+        expected_addr = ev.layout().slot_ptr[(0, 0)] + len(c0)
         assert isinstance(win.command_menu, GotoMenu)
         assert win.command_menu._current_address == expected_addr
 
     def test_on_update_command_validates_and_marks_invalid_field(self, qtbot):
-        ev = build_event([EventCommand.check_gold(0x100, 1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.check_gold(0x100, 1), EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         win.tree.setCurrentIndex(win.model.index(0, 0, _f0(win)))
         win.command_menu.amount.setText("ZZZZ")
 
-        snapshot = bytes(ev.data)
+        snapshot = bytes(ev.to_packet_bytes())
         win.on_update_command()
-        assert bytes(ev.data) == snapshot
+        assert bytes(ev.to_packet_bytes()) == snapshot
         assert win.command_menu.amount.toolTip() != ""
 
     def test_update_same_opcode_refreshes_label_and_opcode_change_preserves_expansion(self, qtbot):
         body = EventCommand.script_speed(1)
         if_cmd = EventCommand.if_mem_op_value(0x7F0200, Operation.EQUALS, 1, 1, len(body) + 1)
-        ev = build_event([if_cmd, body, EventCommand.return_cmd()])
+        ev = build_script([if_cmd, body, EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         win.tree.expandAll()
 
@@ -269,7 +275,7 @@ class TestSelectionAndMenus:
 class TestEditingAndObjectActions:
     def test_viewer_copy_cut_paste_delete_and_logging(self, qtbot):
         c1, c2 = EventCommand.script_speed(1), EventCommand.pause(1)
-        ev = build_event([c1, c2, EventCommand.return_cmd()])
+        ev = build_script([c1, c2, EventCommand.return_cmd()])
         win, _, log = make_viewer(qtbot, ev)
         f0 = _f0(win)
 
@@ -303,7 +309,7 @@ class TestEditingAndObjectActions:
         assert win.model.index(1, 0, f0).internalPointer().command == c1
 
     def test_on_insert_pressed_on_empty_conditional_inserts_as_first_child(self, qtbot):
-        ev = build_event([EventCommand.if_has_item(1, 1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.if_has_item(1, 1), EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
         f0 = _f0(win)
 
@@ -316,7 +322,7 @@ class TestEditingAndObjectActions:
 
     def test_on_insert_pressed_at_last_command_of_func0_stays_in_func0(self, qtbot):
         f1_cmd = EventCommand.script_speed(9)
-        ev = build_event([{0: [EventCommand.script_speed(1)], 1: [f1_cmd, EventCommand.return_cmd()]}])
+        ev = build_script([{0: [EventCommand.script_speed(1)], 1: [f1_cmd, EventCommand.return_cmd()]}])
         win, _, _ = make_viewer(qtbot, ev)
         obj0 = win.model.index(0, 0, QModelIndex())
         f0 = win.model.index(0, 0, obj0)
@@ -329,11 +335,11 @@ class TestEditingAndObjectActions:
 
     def test_on_new_command_pressed_uses_func_id_and_blocks_linked_functions(self, qtbot):
         c_start, c_f01, ret = EventCommand.script_speed(0), EventCommand.script_speed(2), EventCommand.return_cmd()
-        ev = build_event([{0: [c_start, ret], 4: [c_f01, ret]}])
-        # Overwrite Object 0 slot 3's 2-byte pointer with 0x0000 (an unresolved link),
-        # so process_script hides slot 3 and places Function 01 (slot 4) at tree row 3.
-        slot_3_ptr_offset = 2 * 3
-        ev.data[slot_3_ptr_offset:slot_3_ptr_offset + 2] = (0x0000).to_bytes(2, 'little')
+        ev = build_script([{0: [c_start, ret], 4: [c_f01, ret]}])
+        # Mark Object 0 slot 3 as an unresolved link (0x0000), so process_script
+        # hides slot 3 and places Function 01 (slot 4) at tree row 3.
+        ev.objects[0].slots[3] = FunctionLink(RawOffsetLinkTarget(0x0000))
+        ev.mark_dirty()
 
         win, _, _ = make_viewer(qtbot, ev)
         obj0 = win.model.index(0, 0, QModelIndex())
@@ -342,19 +348,20 @@ class TestEditingAndObjectActions:
         assert act_link_idx.internalPointer().is_link
         win.tree.setCurrentIndex(act_link_idx)
         assert not win.new_command_button.isEnabled()
-        snap = bytes(ev.data)
+        snap = bytes(ev.to_packet_bytes())
         win.on_new_command_pressed()
-        assert bytes(ev.data) == snap
+        assert bytes(ev.to_packet_bytes()) == snap
 
         f01_idx = win.model.index(3, 0, obj0)
         assert f01_idx.internalPointer().func_id == 4
         win.tree.setCurrentIndex(f01_idx)
         win.on_new_command_pressed()
-        assert ev.get_function(0, 4).commands == [ret, c_f01, ret]
+        f4_cmds = [ev.materialize_command(s) for s in ev.get_owned_function(0, 4).body]
+        assert f4_cmds == [ret, c_f01, ret]
 
     def test_viewer_new_object_init_add_remove_and_link_actions(self, qtbot):
         ret = EventCommand.return_cmd()
-        ev = build_event([
+        ev = build_script([
             {0: [EventCommand.pause(1), ret]},
             {0: [EventCommand.script_speed(2), ret]},
         ])
@@ -372,27 +379,46 @@ class TestEditingAndObjectActions:
         assert process_script(ev)[0].children[1].is_link
         win.on_init_function_pressed(0, 1)
         assert not process_script(ev)[0].children[1].is_link
-        assert ev._function_is_real(0, 1)
-        assert ev.get_function(0, 1).commands == [ret]
+        assert isinstance(ev.get_slot(0, 1), OwnedFunction)
+        assert [ev.materialize_command(s) for s in ev.get_owned_function(0, 1).body] == [ret]
 
         # Add arbitrary function (slot 3) -> remove -> slot 3 empty again
         win.on_add_function_pressed(0)
-        assert ev._function_is_real(0, 3)
+        assert isinstance(ev.get_slot(0, 3), OwnedFunction)
         win.on_remove_function_pressed(0, 3)
-        assert ev._function_is_empty(0, 3)
+        assert isinstance(ev.get_slot(0, 3), EmptySlot)
 
         # Convert Obj 0 Activate to link -> break link via viewer
         win.model.convert_to_link(0, 1, 1, 0)
-        assert ev._function_is_linked(0, 1)
-        assert ev.get_link_target(0, 1) == (1, 0)
+        assert isinstance(ev.get_slot(0, 1), FunctionLink)
+        assert ev.resolve_slot_target(0, 1) == (1, 0)
         win.on_break_link_pressed(0, 1)
-        assert not ev._function_is_linked(0, 1)
-        assert ev._function_is_empty(0, 1)
+        assert isinstance(ev.get_slot(0, 1), EmptySlot)
+
+    def test_link_target_dialog_lists_only_owned_functions(self, qtbot):
+        ret = EventCommand.return_cmd()
+        ev = build_script([
+            {0: [ret], 1: [ret]},
+            {0: [ret]},
+        ])
+        dlg = temporalredux._LinkTargetDialog(ev, source_obj_id=0, source_func_id=1)
+        qtbot.addWidget(dlg)
+        assert dlg._targets == [(0, 0), (1, 0)]
+        assert dlg.selected_target() == (0, 0)
+
+    def test_deleting_only_command_shows_error_without_crashing(self, qtbot):
+        ev = build_script([EventCommand.return_cmd()])
+        win, _, _ = make_viewer(qtbot, ev)
+        f0 = _f0(win)
+        win.tree.setCurrentIndex(win.model.index(0, 0, f0))
+        win.on_delete_pressed()
+        assert win.model.rowCount(f0) == 1
+        assert "empty" in win.command_label.text().lower()
 
     def test_new_object_button_enforces_0x40_limit(self, qtbot):
         max_snes_objects = 0x40  # 64-object hardware/script ceiling
         ret = EventCommand.return_cmd()
-        ev = build_event([{0: [ret]} for _ in range(max_snes_objects)])
+        ev = build_script([{0: [ret]} for _ in range(max_snes_objects)])
         win, _, _ = make_viewer(qtbot, ev)
         win.on_new_object_pressed()
         assert ev.num_objects == max_snes_objects
@@ -406,7 +432,7 @@ class TestEditingAndObjectActions:
 class TestSearchShortcutsSaveAndStrings:
     def test_search_next_survives_model_mutation_without_dangling_index(self, qtbot):
         c0, c1 = EventCommand.script_speed(1), EventCommand.script_speed(2)
-        ev = build_event([c0, c1, EventCommand.return_cmd()])
+        ev = build_script([c0, c1, EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
 
         win.search_box.setText("Speed")
@@ -421,7 +447,7 @@ class TestSearchShortcutsSaveAndStrings:
     def test_edit_shortcuts_are_not_window_global(self, qtbot):
         """Cut/Copy/Paste actions must not have WindowShortcut context that steals
         Ctrl+C/X/V from QLineEdit / QPlainTextEdit widgets."""
-        ev = build_event([EventCommand.return_cmd()])
+        ev = build_script([EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, ev)
 
         edit_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "Edit")
@@ -431,7 +457,7 @@ class TestSearchShortcutsSaveAndStrings:
     def test_creating_textbox_from_non_textbox_does_not_wipe_existing_string(self, qtbot):
         s0 = CTString.from_ascii("Keep me!{null}")
         s0.compress()
-        ev = build_event([EventCommand.return_cmd()], strings=[s0])
+        ev = build_script([EventCommand.return_cmd()], strings=[s0])
         win, backend, _ = make_viewer(qtbot, ev)
 
         win.tree.setCurrentIndex(win.model.index(0, 0, _f0(win)))
@@ -449,8 +475,31 @@ class TestSearchShortcutsSaveAndStrings:
         assert backend.modified_strings == []
         assert CTString.ct_bytes_to_ascii(bytes(ev.strings[0])) == "Keep me!{null}"
 
+    def test_editing_textbox_string_refreshes_tree_preserving_expansion(self, qtbot):
+        s0 = CTString.from_ascii("Old text{null}")
+        s0.compress()
+        tb = EventCommand.text_box(0)
+        if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=len(tb) + 1)
+        ev = build_script([if_cmd, tb, EventCommand.return_cmd()], strings=[s0])
+        win, backend, _ = make_viewer(qtbot, ev)
+        win.tree.expandAll()
+
+        if_idx = win.model.index(0, 0, _f0(win))
+        tb_idx = win.model.index(0, 0, if_idx)
+        win.tree.setCurrentIndex(tb_idx)
+        assert win.tree.isExpanded(if_idx)
+        assert isinstance(win.command_menu, TextboxMenu)
+
+        win.command_menu._string_content.setPlainText("New text{null}")
+        win.on_update_command()
+
+        assert backend.modified_strings == [(0, 0, "New text{null}")]
+        assert win.tree.isExpanded(if_idx)
+        assert win.tree.currentIndex() == tb_idx
+        assert "New text" in tb_idx.internalPointer().name
+
     def test_save_read_only_and_write_error_handling(self, qtbot, monkeypatch, tmp_path):
-        ev = build_event([EventCommand.return_cmd()])
+        ev = build_script([EventCommand.return_cmd()])
 
         ro_win, ro_backend, _ = make_viewer(qtbot, ev, read_only=True)
         ro_win.on_save()
@@ -465,23 +514,18 @@ class TestSearchShortcutsSaveAndStrings:
         assert len(warnings) == 1
         assert win.state.file == Path("test.smc")
 
-    def test_save_as_updates_state_file_and_warns_on_discrepancy(self, qtbot, monkeypatch, tmp_path):
-        ev = build_event([EventCommand.return_cmd()])
-        win, _, _ = make_viewer(qtbot, ev)
+    def test_save_as_updates_state_file(self, qtbot, monkeypatch, tmp_path):
+        ev = build_script([EventCommand.return_cmd()])
+        win, backend, _ = make_viewer(qtbot, ev)
 
         dest = tmp_path / "new.smc"
         monkeypatch.setattr(temporalredux.QFileDialog, 'getSaveFileName', lambda *a, **k: (str(dest), ""))
         win.on_save_as()
         assert win.state.file == dest
-
-        warnings = []
-        monkeypatch.setattr(win, 'compare_tree_with_script', lambda *a, **k: (False, ["bad"]))
-        monkeypatch.setattr(QMessageBox, 'warning', lambda *a, **k: warnings.append(a))
-        assert win._save_location(0) is False
-        assert len(warnings) == 1
+        assert backend.saved_paths == [dest]
 
     def test_location_selector_appends_hex_location_id(self, qtbot):
-        ev = build_event([EventCommand.return_cmd()])
+        ev = build_script([EventCommand.return_cmd()])
         win, _, _ = make_viewer(qtbot, {0x001: ev, 0x10F: ev})
         labels = [win.location_selector.itemText(i) for i in range(win.location_selector.count())]
         assert labels == ["Loc 1 (0x001)", "Loc 271 (0x10F)"]

@@ -185,13 +185,13 @@ class DiffModel(QAbstractItemModel):
             if col == DiffColumn.LEFT_ADDRESS:
                 return f"0x{dl.left_address:04X}" if dl.left_address is not None else ""
             if col == DiffColumn.LEFT_COMMAND:
-                return dl.left_name if dl.left is not None else ""
+                return ("  " * dl.left_depth + dl.left_name) if dl.left is not None else ""
             if col == DiffColumn.STATUS:
                 return _STATUS_SYMBOL.get(dl.status, "")
             if col == DiffColumn.RIGHT_ADDRESS:
                 return f"0x{dl.right_address:04X}" if dl.right_address is not None else ""
             if col == DiffColumn.RIGHT_COMMAND:
-                return dl.right_name if dl.right is not None else ""
+                return ("  " * dl.right_depth + dl.right_name) if dl.right is not None else ""
             return None
 
         if role == Qt.ItemDataRole.BackgroundRole:

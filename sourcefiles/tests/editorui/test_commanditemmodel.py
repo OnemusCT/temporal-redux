@@ -10,9 +10,10 @@ from PyQt6.QtCore import QModelIndex, Qt
 
 from editorui.commanditem import CommandItem, process_script
 from editorui.commanditemmodel import CommandModel, _get_all_commands
+from eventast import EmptyFunctionError, EventScript, JumpRangeError
 from jetsoftime.ctrom import CTRom
 from jetsoftime.eventcommand import EventCommand, Operation
-from tests.helpers import build_event, build_minimal_event, make_command_model
+from tests.helpers import StubBackend, build_minimal_script, build_script, make_command_model
 
 _TEST_ROM = Path(__file__).parent.parent / 'Chrono Trigger (U) [!].smc'
 _LOC_ID = 0x001  # Scene 001 - Crono's Kitchen
@@ -23,11 +24,11 @@ def _func0_idx(model: CommandModel) -> QModelIndex:
     return model.index(0, 0, obj0)
 
 
-def _jump_byte_in_data(event, item: CommandItem) -> int:
-    """Read the raw conditional jump-offset byte directly from `event.data`."""
+def _jump_byte_in_data(script: EventScript, item: CommandItem) -> int:
+    """Read the compiled conditional jump-offset byte directly from compiled bytecode."""
     cmd = item.command
     arg_offset = len(cmd) - cmd.arg_lens[-1]
-    return event.data[item.address + arg_offset]
+    return script.compile().data[item.address + arg_offset]
 
 
 def _compare_items(current_items, processed_items, path, discrepancies) -> bool:
@@ -117,10 +118,10 @@ def _find_if_cl_return_func(model: CommandModel):
 @pytest.fixture
 def minimal_model():
     """Single-object model whose Startup contains only `[Return]` at `start` (0x20)."""
-    event = build_minimal_event()
-    model = make_command_model(event)
-    start = event.get_function_start(0, 0)
-    return model, event, _func0_idx(model), start
+    script = build_minimal_script()
+    model = make_command_model(script)
+    start = script.layout().slot_ptr[(0, 0)]
+    return model, script, _func0_idx(model), start
 
 
 @pytest.fixture
@@ -198,7 +199,7 @@ class TestQtModelInterface:
         c_start = EventCommand.pause(1)
         ret = EventCommand.return_cmd()
         c_idle = EventCommand.script_speed(3)
-        ev = build_event([c_start, ret])
+        ev = build_script([c_start, ret])
         model = make_command_model(ev)
         f0 = _func0_idx(model)
 
@@ -217,7 +218,7 @@ class TestQtModelInterface:
         assert model.rowCount(f0) == 2
 
     def test_command_model_link_data_roles(self):
-        ev = build_event([{0: [EventCommand.return_cmd()]}, {0: [EventCommand.return_cmd()]}])
+        ev = build_script([{0: [EventCommand.return_cmd()]}, {0: [EventCommand.return_cmd()]}])
         ev.set_function_link(0, 1, 1, 0)
         model = make_command_model(ev)
         obj0 = model.index(0, 0, QModelIndex())
@@ -294,8 +295,8 @@ class TestCommandCrud:
         c1 = EventCommand.pause(1)
         jmp = EventCommand.jump_back(4)
         ret = EventCommand.return_cmd()
-        ev = build_event([c0, c1, jmp, ret])
-        start = ev.get_function_start(0, 0)
+        ev = build_script([c0, c1, jmp, ret])
+        start = ev.layout().slot_ptr[(0, 0)]
         model = make_command_model(ev)
 
         for replacement in (
@@ -351,7 +352,7 @@ class TestConditionalsAndNesting:
         if3 = EventCommand.if_storyline_counter_lt(3, len(leaf) + 1)                         # 3B, jump=2
         if2 = EventCommand.if_storyline_counter_lt(2, len(if3) + len(leaf) + 1)              # 3B, jump=5
         if1 = EventCommand.if_storyline_counter_lt(1, len(if2) + len(if3) + len(leaf) + 1)   # 3B, jump=8
-        ev = build_event([if1, if2, if3, leaf, EventCommand.return_cmd()])
+        ev = build_script([if1, if2, if3, leaf, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: If(Storyline < 0x01)                       [jump=8 -> 0x2A]
         # 0x23:   If(Storyline < 0x02)                     [jump=5 -> 0x2A]
@@ -412,7 +413,7 @@ class TestConditionalsAndNesting:
         jump offset and child commands intact instead of zeroing the jump byte."""
         body_cmd = EventCommand.script_speed(1)  # 2B
         if_cmd = EventCommand.if_mem_op_value(0x7F0200, Operation.EQUALS, 1, 1, len(body_cmd) + 1)
-        ev = build_event([if_cmd, body_cmd, EventCommand.return_cmd()])
+        ev = build_script([if_cmd, body_cmd, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: If(0x7F0200 == 01)              [5B, jump=3 -> 0x27]
         # 0x25:   Set script speed to 01        [2B]
@@ -436,7 +437,7 @@ class TestConditionalsAndNesting:
         assert model.index(0, 0, new_if_idx).internalPointer().command == body_cmd
 
     def test_update_non_conditional_to_conditional_sets_empty_jump_to_one(self):
-        ev = build_event([EventCommand.pause(1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.pause(1), EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: Pause for 1 second              [1B]
         # 0x21: Return
@@ -455,7 +456,7 @@ class TestConditionalsAndNesting:
         child = EventCommand.script_speed(5)
         if_cmd = EventCommand.if_has_item(item_id=2, jump_bytes=len(child) + 1)
         ret_cmd = EventCommand.return_cmd()
-        ev = build_event([if_cmd, child, ret_cmd])
+        ev = build_script([if_cmd, child, ret_cmd])
         model = make_command_model(ev)
         # 0x20: If(!has_item(Iron Blade))       [3B, jump=3 -> 0x25]
         # 0x23:   Set script speed to 05        [2B]
@@ -588,7 +589,7 @@ class TestCopyCutPaste:
         child = EventCommand.script_speed(5)
         if_cmd = EventCommand.if_has_item(item_id=2, jump_bytes=len(child) + 1)
         anchor = EventCommand.pause(1)
-        ev = build_event([if_cmd, child, anchor, EventCommand.return_cmd()])
+        ev = build_script([if_cmd, child, anchor, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: If(!has_item(Iron Blade))       [3B, jump=3 -> 0x25]
         # 0x23:   Set script speed to 05        [2B]
@@ -617,7 +618,7 @@ class TestCopyCutPaste:
         child = EventCommand.return_cmd()
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=len(child) + 1)
         f1_cmd = EventCommand.script_speed(7)
-        ev = build_event([{0: [if_cmd, child], 1: [f1_cmd, EventCommand.return_cmd()]}])
+        ev = build_script([{0: [if_cmd, child], 1: [f1_cmd, EventCommand.return_cmd()]}])
         model = make_command_model(ev)
         # Startup / Idle:
         #   0x20: If(!has_item(Wood Sword))     [3B, jump=2 -> 0x24]
@@ -646,7 +647,7 @@ class TestCopyCutPaste:
         assert model.index(0, 0, new_f1).internalPointer().command == f1_cmd
 
     def test_copy_and_paste_ignore_non_command_nodes(self):
-        ev = build_event([EventCommand.pause(1), EventCommand.return_cmd()])
+        ev = build_script([EventCommand.pause(1), EventCommand.return_cmd()])
         model = make_command_model(ev)
         # Object 00:
         #   Startup / Idle:
@@ -662,16 +663,16 @@ class TestCopyCutPaste:
         assert model.copy_items([f0]) == []
 
         copied = model.copy_items([cmd0])
-        snapshot = bytes(ev.data)
+        snapshot = bytes(ev.to_packet_bytes())
         model.paste_items(copied, obj0)
         model.paste_items(copied, f1_link)
         # State unchanged
-        assert bytes(ev.data) == snapshot
+        assert bytes(ev.to_packet_bytes()) == snapshot
 
     def test_cut_multiple_objects_deletes_the_selected_objects(self):
         c0, c1, c2 = EventCommand.script_speed(0), EventCommand.script_speed(1), EventCommand.script_speed(2)
         ret = EventCommand.return_cmd()
-        ev = build_event([{0: [c0, ret]}, {0: [c1, ret]}, {0: [c2, ret]}])
+        ev = build_script([{0: [c0, ret]}, {0: [c1, ret]}, {0: [c2, ret]}])
         model = make_command_model(ev)
         # Object 00 -> Startup: 0x60: Set script speed to 00, 0x62: Return
         # Object 01 -> Startup: 0x63: Set script speed to 01, 0x65: Return
@@ -734,7 +735,7 @@ class TestDragDrop:
         pause_cmd = EventCommand.pause(1)
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=1)  # empty block
         ret_cmd = EventCommand.return_cmd()
-        ev = build_event([pause_cmd, if_cmd, ret_cmd])
+        ev = build_script([pause_cmd, if_cmd, ret_cmd])
         model = make_command_model(ev)
         # 0x20: Pause for 1 second              [1B]
         # 0x21: If(!has_item(Wood Sword))       [3B, jump=1 -> 0x24]
@@ -761,7 +762,7 @@ class TestDragDrop:
         body_jump = len(cmd_a) + len(cmd_b) + 1  # 4B body + 1 = 5
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=body_jump)
         after_cmd = EventCommand.pause(1)
-        ev = build_event([if_cmd, cmd_a, cmd_b, after_cmd, EventCommand.return_cmd()])
+        ev = build_script([if_cmd, cmd_a, cmd_b, after_cmd, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: If(!has_item(Wood Sword))       [3B, jump=5 -> 0x27]
         # 0x23:   Set script speed to 01        [2B]
@@ -790,7 +791,7 @@ class TestDragDrop:
         c1, c2, c3 = EventCommand.script_speed(1), EventCommand.script_speed(2), EventCommand.script_speed(3)
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=len(c1) + len(c2) + len(c3) + 1)
         outside = EventCommand.pause(1)
-        ev = build_event([if_cmd, c1, c2, c3, outside, EventCommand.return_cmd()])
+        ev = build_script([if_cmd, c1, c2, c3, outside, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: If(!has_item(Wood Sword))       [3B, jump=7 -> 0x29]
         # 0x23:   Set script speed to 01        [2B]
@@ -820,7 +821,7 @@ class TestDragDrop:
     def test_drop_onto_last_command_of_func0_stays_in_func0(self):
         c0, c1 = EventCommand.pause(1), EventCommand.end_cmd()
         f1_cmd = EventCommand.script_speed(9)
-        ev = build_event([{0: [c0, c1], 1: [f1_cmd, EventCommand.return_cmd()]}])
+        ev = build_script([{0: [c0, c1], 1: [f1_cmd, EventCommand.return_cmd()]}])
         model = make_command_model(ev)
         # Startup / Idle:
         #   0x20: Pause for 1 second            [1B]
@@ -848,7 +849,7 @@ class TestDragDrop:
         assert model.index(0, 0, new_f1).internalPointer().command == f1_cmd
 
     def test_object_and_function_nodes_not_draggable_and_invalid_drops_rejected(self):
-        ev = build_event([{
+        ev = build_script([{
             0: [EventCommand.pause(1), EventCommand.return_cmd()],
             1: [EventCommand.script_speed(5), EventCommand.return_cmd()],
         }])
@@ -891,7 +892,7 @@ class TestDragDrop:
 
     def test_multi_item_copy_and_drop_preserve_script_address_order(self):
         c1, c2, c3 = EventCommand.script_speed(1), EventCommand.script_speed(2), EventCommand.script_speed(3)
-        ev = build_event([c1, c2, c3, EventCommand.return_cmd()])
+        ev = build_script([c1, c2, c3, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: Set script speed to 01          [2B]
         # 0x22: Set script speed to 02          [2B]
@@ -919,7 +920,7 @@ class TestDragDrop:
         inner = EventCommand.if_storyline_counter_lt(5, len(leaf) + 1)
         outer = EventCommand.if_has_item(item_id=1, jump_bytes=len(inner) + len(leaf) + 1)
         survivor = EventCommand.script_speed(9)
-        ev = build_event([outer, inner, leaf, survivor, EventCommand.return_cmd()])
+        ev = build_script([outer, inner, leaf, survivor, EventCommand.return_cmd()])
         model = make_command_model(ev)
         # 0x20: If(!has_item(Wood Sword))       [3B, jump=6 -> 0x28]
         # 0x23:   If(Storyline < 0x05)          [3B, jump=3 -> 0x28]
@@ -965,7 +966,7 @@ class TestDragDrop:
         if_last = EventCommand.if_has_item(item_id=3, jump_bytes=1)  # empty If
         cl_last = EventCommand.change_location(0x001, 5, 6)
 
-        ev = build_event([
+        ev = build_script([
             {0: [if_obj0, body0, ret]},
             {0: [if_obj1, body1, ret]},
             {0: [if_last, cl_last, ret]},
@@ -1010,9 +1011,9 @@ class TestDragDrop:
     @pytest.mark.rom
     def test_rom_drag_drop_into_if_no_discrepancy(self, scene_001_ct_rom):
         """ROM regression: after moving ChangeLocation into If in the last object of
-        Scene 001, re-parsing script.data must produce an identical tree."""
-        event = scene_001_ct_rom.script_manager.get_script(_LOC_ID)
-        model = make_command_model(event, location_id=_LOC_ID)
+        Scene 001, re-projecting the EventScript must produce an identical tree."""
+        script = scene_001_ct_rom.script_manager.get_script(_LOC_ID)
+        model = make_command_model(script, location_id=_LOC_ID)
 
         func_index, if_index, cl_index = _find_if_cl_return_func(model)
         if func_index is None:
@@ -1034,7 +1035,7 @@ class TestDragDrop:
         #   Return
 
         discrepancies: list[str] = []
-        assert _compare_items(model._root_item.children, process_script(event), [], discrepancies), (
+        assert _compare_items(model._root_item.children, process_script(script), [], discrepancies), (
             "Tree discrepancies after drag-drop into If:\n" + "\n".join(f"  - {d}" for d in discrepancies)
         )
 
@@ -1042,8 +1043,8 @@ class TestDragDrop:
     def test_rom_resync_does_not_corrupt_unrelated_objects(self, scene_001_ct_rom):
         """ROM regression: objects other than the last one must keep identical
         conditional jump bytes after moving ChangeLocation into If."""
-        event = scene_001_ct_rom.script_manager.get_script(_LOC_ID)
-        model = make_command_model(event, location_id=_LOC_ID)
+        script = scene_001_ct_rom.script_manager.get_script(_LOC_ID)
+        model = make_command_model(script, location_id=_LOC_ID)
 
         func_index, if_index, cl_index = _find_if_cl_return_func(model)
         if func_index is None:
@@ -1066,3 +1067,154 @@ class TestDragDrop:
             "Jump bytes corrupted for unrelated objects:\n"
             + "\n".join(f"  addr=0x{a:04X}: was {v[0]}, now {v[1]}" for a, v in sorted(corrupted.items()))
         )
+
+
+# ------------------------------------------------------------------ #
+# AST-Backed Model Guarantees (Direction Flip, Promotion, Rollback)  #
+# ------------------------------------------------------------------ #
+
+class TestAstModelGuarantees:
+    def test_drag_drop_flips_goto_direction_automatically(self):
+        """Dragging a Goto target from after the Goto to before it (and back)
+        must automatically flip 0x10 (forward) <-> 0x11 (backward)."""
+        anchor = EventCommand.script_speed(1)   # 2B at 0x20
+        jmp = EventCommand.jump_forward(2)      # 2B at 0x22 -> target = 0x22 + 1 + 2 = 0x25
+        filler = EventCommand.pause(1)          # 1B at 0x24
+        target = EventCommand.script_speed(9)   # 2B at 0x25
+        ret = EventCommand.return_cmd()         # 1B at 0x27
+        script = build_script([anchor, jmp, filler, target, ret])
+        model = make_command_model(script)
+        f0 = _func0_idx(model)
+
+        # Move `target` (row 3) right after `anchor` (row 0) -> before `jmp`
+        mime = model.mimeData([model.index(3, 0, f0)])
+        assert model.dropMimeData(mime, Qt.DropAction.MoveAction, -1, 0, model.index(0, 0, f0))
+        # Layout: [anchor(0x20,2B), target(0x22,2B), jmp(0x24,2B), filler(0x26,1B), ret(0x27,1B)]
+        jmp_item = model.index(2, 0, f0).internalPointer()
+        target_item = model.index(1, 0, f0).internalPointer()
+        assert jmp_item.command.command == 0x11  # flipped to backward jump
+        assert jmp_item.address + 1 - jmp_item.command.args[0] == target_item.address
+
+        # Move `target` (row 1) back after `filler` (row 3) -> after `jmp`
+        mime = model.mimeData([model.index(1, 0, f0)])
+        assert model.dropMimeData(mime, Qt.DropAction.MoveAction, -1, 0, model.index(3, 0, f0))
+        # Layout: [anchor(0x20,2B), jmp(0x22,2B), filler(0x24,1B), target(0x25,2B), ret(0x27,1B)]
+        jmp_item = model.index(1, 0, f0).internalPointer()
+        target_item = model.index(3, 0, f0).internalPointer()
+        assert jmp_item.command.command == 0x10  # flipped back to forward jump
+        assert jmp_item.address + 1 + jmp_item.command.args[0] == target_item.address
+
+    def test_update_conditional_to_non_conditional_promotes_body(self):
+        c1, c2 = EventCommand.script_speed(1), EventCommand.script_speed(2)
+        if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=len(c1) + len(c2) + 1)
+        ret = EventCommand.return_cmd()
+        script = build_script([if_cmd, c1, c2, ret])
+        model = make_command_model(script)
+        f0 = _func0_idx(model)
+
+        if_item = model.index(0, 0, f0).internalPointer()
+        replacement = EventCommand.pause(1)
+        model.update_command(if_item, replacement)
+
+        assert model.rowCount(f0) == 4
+        assert [model.index(r, 0, f0).internalPointer().command for r in range(4)] == [
+            replacement, c1, c2, ret
+        ]
+
+    def test_update_command_to_goto_resolves_target_symbolically(self):
+        """Updating a command to a Goto resolves the menu's relative offset into a
+        symbolic NodeTarget so subsequent insertions between Goto and target shift it."""
+        c0 = EventCommand.pause(1)              # 0x20 (1B)
+        c1 = EventCommand.script_speed(1)       # 0x21 (2B)
+        target = EventCommand.script_speed(9)   # 0x23 (2B)
+        ret = EventCommand.return_cmd()         # 0x25 (1B)
+        script = build_script([c0, c1, target, ret])
+        model = make_command_model(script)
+        f0 = _func0_idx(model)
+
+        # Replace c0 at 0x20 with Goto targeting `target` at 0x23 -> arg = 0x23 - 0x20 - 1 = 2
+        # Wait: replacing 1B c0 with 2B Goto shifts c1 to 0x22 and target to 0x24;
+        # GotoMenu computes offset against the pre-edit layout where target is at 0x23.
+        model.update_command(model.index(0, 0, f0).internalPointer(), EventCommand.jump_forward(2))
+        jmp_item = model.index(0, 0, f0).internalPointer()
+        target_item = model.index(2, 0, f0).internalPointer()
+        assert jmp_item.command.command == 0x10
+        assert jmp_item.address + 1 + jmp_item.command.args[0] == target_item.address
+
+        # Insert a 2B command between Goto and target -> Goto must stay locked on target
+        model.insert_command(f0, 1, EventCommand.script_speed(4))
+        jmp_item = model.index(0, 0, f0).internalPointer()
+        target_item = model.index(3, 0, f0).internalPointer()
+        assert jmp_item.address + 1 + jmp_item.command.args[0] == target_item.address
+
+    def test_paste_loop_twice_produces_independent_self_contained_loops(self):
+        head = EventCommand.script_speed(7)  # 2B at 0x20
+        loop = EventCommand.jump_back(3)     # 2B at 0x22 -> 0x22 + 1 - 3 = 0x20 (head)
+        ret = EventCommand.return_cmd()      # 1B at 0x24
+        script = build_script([head, loop, ret])
+        model = make_command_model(script)
+        f0 = _func0_idx(model)
+
+        copied = model.copy_items([model.index(0, 0, f0), model.index(1, 0, f0)])
+        model.paste_items(copied, model.index(1, 0, f0))
+        model.paste_items(copied, model.index(3, 0, f0))
+
+        # [head0, loop0, head1, loop1, head2, loop2, ret]
+        assert model.rowCount(f0) == 7
+        for pair_idx in (0, 2, 4):
+            h = model.index(pair_idx, 0, f0).internalPointer()
+            j = model.index(pair_idx + 1, 0, f0).internalPointer()
+            assert h.command == head
+            assert j.command.command == 0x11
+            assert j.address + 1 - j.command.args[0] == h.address
+
+    def test_cross_location_paste_preserves_internal_loop(self):
+        head = EventCommand.script_speed(7)
+        loop = EventCommand.jump_back(3)
+        ret = EventCommand.return_cmd()
+        src = build_script([head, loop, ret])
+        dst = build_script([EventCommand.pause(1), ret])
+        backend = StubBackend({0: src, 1: dst})
+        model = make_command_model(backend, location_id=0)
+        f0 = _func0_idx(model)
+
+        copied = model.copy_items([model.index(0, 0, f0), model.index(1, 0, f0)])
+        model.change_location(1)
+        dst_f0 = _func0_idx(model)
+        model.paste_items(copied, model.index(0, 0, dst_f0))
+
+        assert model.rowCount(dst_f0) == 4
+        pasted_head = model.index(1, 0, dst_f0).internalPointer()
+        pasted_loop = model.index(2, 0, dst_f0).internalPointer()
+        assert pasted_head.command == head
+        assert pasted_loop.command.command == 0x11
+        assert pasted_loop.address + 1 - pasted_loop.command.args[0] == pasted_head.address
+
+    def test_failed_transaction_rolls_back_and_subsequent_edits_still_work(self):
+        """After a failed edit (JumpRangeError), ID-based resolution ensures
+        subsequent edits mutate the live restored AST rather than detached nodes."""
+        filler = [EventCommand.script_speed(1) for _ in range(127)]  # 254 bytes (exact max body)
+        if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=255)
+        script = build_script([if_cmd, *filler, EventCommand.return_cmd()])
+        model = make_command_model(script)
+        f0 = _func0_idx(model)
+        if_idx = model.index(0, 0, f0)
+
+        snap = bytes(script.to_packet_bytes())
+        with pytest.raises(JumpRangeError):
+            model.insert_command(if_idx, 0, EventCommand.pause(1))
+        assert bytes(script.to_packet_bytes()) == snap
+        assert model.rowCount(if_idx) == 127
+
+        # Subsequent valid edit on the same ConditionalNode index must succeed!
+        model.delete_command(model.index(0, 0, if_idx))
+        assert model.rowCount(if_idx) == 126
+        assert if_idx.internalPointer().command.args[-1] == 253
+
+    def test_deleting_only_command_in_function_raises_and_rolls_back(self, minimal_model):
+        model, script, f0, _ = minimal_model
+        snap = bytes(script.to_packet_bytes())
+        with pytest.raises(EmptyFunctionError):
+            model.delete_command(model.index(0, 0, f0))
+        assert bytes(script.to_packet_bytes()) == snap
+        assert model.rowCount(f0) == 1

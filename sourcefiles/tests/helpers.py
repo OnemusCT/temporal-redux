@@ -10,7 +10,6 @@ from editorui.commanditem import CommandItem
 from editorui.commanditemmodel import CommandModel
 from eventast import CommandNode, EventScript, parse_event_script
 from jetsoftime import byteops
-from jetsoftime.ctevent import Event
 from jetsoftime.ctstrings import CTString
 from jetsoftime.eventcommand import EventCommand, Platform
 from jetsoftime.eventfunction import EventFunction
@@ -39,7 +38,7 @@ def _to_bytes(source: bytearray | bytes | EventFunction | Iterable[EventCommand]
     return out
 
 
-def build_event(
+def build_script(
     obj_funcs: (
         list[dict[int, bytearray | bytes | EventFunction | Iterable[EventCommand]]]
         | bytearray
@@ -50,12 +49,12 @@ def build_event(
     *,
     platform: Platform = Platform.SNES,
     strings: list[CTString] | None = None,
-) -> Event:
-    """Build a synthetic Event from per-object function bytecode or command lists.
+) -> EventScript:
+    """Build a synthetic EventScript AST from per-object function bytecode or commands.
 
     `obj_funcs` may be a list of `{func_id: cmds_or_bytes}` dicts (one per object)
     or a single command sequence / bytearray / EventFunction shorthand for a
-    1-object Startup-only event.
+    1-object Startup-only script.
 
     Undefined function slots inherit the preceding defined slot's start pointer.
     """
@@ -76,49 +75,23 @@ def build_event(
             pos = OBJ_PTR_TABLE_SIZE * obj_id + 2 * func_id
             ptrs[pos:pos + 2] = byteops.to_little_endian(last_start, 2)
 
-    event = Event()
-    event.num_objects = num_objects
-    event.data = ptrs + body
-    event.platform = platform
-    event.strings = list(strings) if strings is not None else []
-    return event
-
-
-def build_event_from_map(
-    num_objects: int,
-    functions: dict[tuple[int, int], list[EventCommand]],
-    platform: Platform = Platform.SNES,
-) -> Event:
-    """Build an Event from a `(obj_id, func_id) -> [EventCommand]` mapping."""
-    obj_funcs: list[dict[int, list[EventCommand]]] = [{} for _ in range(num_objects)]
-    for (obj_id, func_id), cmds in functions.items():
-        obj_funcs[obj_id][func_id] = cmds
-    return build_event(obj_funcs, platform=platform)
-
-
-def build_minimal_event() -> Event:
-    """Single-object Event whose Startup holds a single Return (0x00) command."""
-    return build_event([EventCommand.return_cmd()])
-
-
-def build_script(
-    obj_funcs: (
-        list[dict[int, bytearray | bytes | EventFunction | Iterable[EventCommand]]]
-        | bytearray
-        | bytes
-        | EventFunction
-        | Iterable[EventCommand]
-    ),
-    *,
-    platform: Platform = Platform.SNES,
-    strings: list[CTString] | None = None,
-) -> EventScript:
-    """Build a synthetic EventScript AST from per-object function bytecode or commands."""
-    legacy = build_event(obj_funcs, platform=platform, strings=strings)
-    script = parse_event_script(legacy.get_bytearray(), platform=platform)
+    raw_packet = bytearray([num_objects]) + ptrs + body
+    script = parse_event_script(raw_packet, platform=platform)
     if strings is not None:
         script.strings = list(strings)
     return script
+
+
+def build_script_from_map(
+    num_objects: int,
+    functions: dict[tuple[int, int], list[EventCommand]],
+    platform: Platform = Platform.SNES,
+) -> EventScript:
+    """Build an EventScript from a `(obj_id, func_id) -> [EventCommand]` mapping."""
+    obj_funcs: list[dict[int, list[EventCommand]]] = [{} for _ in range(num_objects)]
+    for (obj_id, func_id), cmds in functions.items():
+        obj_funcs[obj_id][func_id] = cmds
+    return build_script(obj_funcs, platform=platform)
 
 
 def build_minimal_script(*, platform: Platform = Platform.SNES) -> EventScript:
@@ -205,7 +178,7 @@ class StubBackend:
 
     def __init__(
         self,
-        events: Event | EventScript | dict[int, Event | EventScript] | None = None,
+        events: EventScript | dict[int, EventScript] | None = None,
         *,
         locations: list[tuple[int, str]] | None = None,
         platform: Platform | None = None,
@@ -213,8 +186,8 @@ class StubBackend:
         write_error: Exception | None = None,
     ):
         if events is None:
-            self._events: dict[int, Event | EventScript] = {}
-        elif isinstance(events, (Event, EventScript)):
+            self._events: dict[int, EventScript] = {}
+        elif isinstance(events, EventScript):
             self._events = {0: events}
         else:
             self._events = dict(events)
@@ -236,7 +209,7 @@ class StubBackend:
         self.saved_paths: list[Path] = []
         self.modified_strings: list[tuple[int, int, str]] = []
 
-    def get_script(self, location_id: int) -> Event:
+    def get_script(self, location_id: int) -> EventScript:
         return self._events[location_id]
 
     def get_location_list(self) -> list[tuple[int, str]]:
@@ -279,7 +252,7 @@ class StubBackend:
 
 
 def make_command_model(
-    event_or_backend: Event | StubBackend,
+    event_or_backend: EventScript | StubBackend,
     *,
     location_id: int = 0,
     log: RecordingLog | None = None,
@@ -299,7 +272,7 @@ def make_command_model(
 
 def make_viewer(
     qtbot,
-    events: Event | dict[int, Event],
+    events: EventScript | dict[int, EventScript],
     *,
     read_only: bool = False,
     file_path: Path = Path("test.smc"),

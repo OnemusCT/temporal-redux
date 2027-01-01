@@ -5,12 +5,12 @@ from PyQt6.QtCore import QMimeData, QModelIndex, QPointF, Qt
 from PyQt6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent
 
 from jetsoftime.eventcommand import EventCommand
-from tests.helpers import build_event, make_viewer
+from tests.helpers import build_script, make_viewer
 
 
 def test_command_tree_view_drag_events_and_indicator(qtbot):
     c1, c2 = EventCommand.pause(1), EventCommand.end_cmd()
-    ev = build_event([c1, c2, EventCommand.return_cmd()])
+    ev = build_script([c1, c2, EventCommand.return_cmd()])
     win, _, _ = make_viewer(qtbot, ev)
     win.tree.show()
     win.tree.expandAll()

@@ -58,17 +58,26 @@ def _remap_jump_target(
     target: JumpTarget,
     id_map: dict[NodeId, NodeId],
     obj_uid_remap: tuple[ObjectId, ObjectId] | None = None,
+    external_fallback: tuple[int, int] | None = None,
 ) -> JumpTarget:
-    if isinstance(target, NodeTarget) and target.node_id in id_map:
-        return NodeTarget(id_map[target.node_id])
-    if isinstance(target, MidInstructionTarget) and target.node_id in id_map:
-        return MidInstructionTarget(id_map[target.node_id], target.byte_offset)
-    if (
-        obj_uid_remap is not None
-        and isinstance(target, FunctionEndTarget)
-        and target.object_uid == obj_uid_remap[0]
-    ):
-        return FunctionEndTarget(obj_uid_remap[1], target.func_id)
+    if isinstance(target, NodeTarget):
+        if target.node_id in id_map:
+            return NodeTarget(id_map[target.node_id])
+        if external_fallback is not None:
+            return RawRelativeTarget(external_fallback[0], external_fallback[1])
+        return target
+    if isinstance(target, MidInstructionTarget):
+        if target.node_id in id_map:
+            return MidInstructionTarget(id_map[target.node_id], target.byte_offset)
+        if external_fallback is not None:
+            return RawRelativeTarget(external_fallback[0], external_fallback[1])
+        return target
+    if isinstance(target, FunctionEndTarget):
+        if obj_uid_remap is not None and target.object_uid == obj_uid_remap[0]:
+            return FunctionEndTarget(obj_uid_remap[1], target.func_id)
+        if external_fallback is not None:
+            return RawRelativeTarget(external_fallback[0], external_fallback[1])
+        return target
     return target
 
 
@@ -76,9 +85,11 @@ def _clone_statement(
     stmt: Statement,
     id_map: dict[NodeId, NodeId] | None = None,
     obj_uid_remap: tuple[ObjectId, ObjectId] | None = None,
+    external_fallbacks: dict[NodeId, tuple[int, int]] | None = None,
 ) -> Statement:
     """Deep-clone a Statement, optionally remapping NodeIds and jump targets."""
     new_id = id_map[stmt.node_id] if id_map is not None else stmt.node_id
+    fallback = external_fallbacks.get(stmt.node_id) if external_fallbacks is not None else None
     match stmt:
         case CommandNode(command=cmd):
             return CommandNode(node_id=new_id, command=clone_command(cmd))
@@ -86,12 +97,15 @@ def _clone_statement(
             return ConditionalNode(
                 node_id=new_id,
                 condition=clone_command(cond),
-                body=[_clone_statement(child, id_map, obj_uid_remap) for child in body],
+                body=[
+                    _clone_statement(child, id_map, obj_uid_remap, external_fallbacks)
+                    for child in body
+                ],
                 zero_jump_raw=zero_raw,
             )
         case GotoNode(target=target, original_opcode=orig_op):
             remapped = (
-                _remap_jump_target(target, id_map, obj_uid_remap)
+                _remap_jump_target(target, id_map, obj_uid_remap, fallback)
                 if id_map is not None
                 else target
             )
@@ -102,7 +116,7 @@ def _clone_statement(
             )
         case RawConditionalNode(condition=cond, target=target):
             remapped = (
-                _remap_jump_target(target, id_map, obj_uid_remap)
+                _remap_jump_target(target, id_map, obj_uid_remap, fallback)
                 if id_map is not None
                 else target
             )
@@ -823,6 +837,29 @@ class EventScript:
                     _collect_roots(slot)
 
         return self._clone_statement_list_fresh_ids(roots)[0]
+
+    def clone_detached(
+        self,
+        statements: Sequence[Statement],
+        *,
+        external_fallbacks: dict[NodeId, tuple[int, int]] | None = None,
+    ) -> list[Statement]:
+        """Deep-clone detached Statement subtrees (e.g. clipboard entries) with fresh
+        NodeIds allocated from this script.
+
+        Internal jumps between statements in `statements` are remapped to the new
+        NodeIds. When `external_fallbacks` is supplied (e.g. cross-script paste),
+        external jump targets are converted to `RawRelativeTarget` using the
+        recorded `(opcode, raw_offset)` fallback instead of referencing foreign IDs.
+        """
+        if not statements:
+            return []
+        id_map: dict[NodeId, NodeId] = {}
+        self._alloc_fresh_ids(statements, id_map)
+        return [
+            _clone_statement(stmt, id_map, external_fallbacks=external_fallbacks)
+            for stmt in statements
+        ]
 
     def _alloc_fresh_ids(
         self,

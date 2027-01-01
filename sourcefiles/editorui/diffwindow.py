@@ -19,6 +19,7 @@ from editorui.diffmodel import DiffModel, DiffColumn
 from editorui.eventdiff import (
     compute_location_diff,
     compute_location_identical,
+    copy_diff_lines,
     CopyEligibility,
     DiffLine,
     DiffStatus,
@@ -26,6 +27,7 @@ from editorui.eventdiff import (
     FunctionDiff,
     LocationDiff,
 )
+from eventast import CompileError
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -373,21 +375,10 @@ class DiffWindow(QMainWindow):
                 lines.append(dl)
         return lines
 
-    def _find_function_diff_for_line(self, target: DiffLine) -> Optional[FunctionDiff]:
-        """Find which FunctionDiff contains the given DiffLine."""
-        diff = self._diff_model.location_diff
-        if diff is None:
-            return None
-        for fd in diff.functions:
-            for line in fd.lines:
-                if line is target:
-                    return fd
-        return None
-
     def _can_copy_all(self, lines: list[DiffLine], direction: _Direction) -> tuple[bool, str]:
         """Check if all lines can be copied in the given direction.
 
-        Returns (ok, reason).  direction is 'left_to_right' or 'right_to_left'.
+        Returns (ok, reason).
         """
         if not lines:
             return False, "No lines selected"
@@ -396,7 +387,6 @@ class DiffWindow(QMainWindow):
                            else dl.copy_right_to_left)
             if eligibility != CopyEligibility.ALLOWED:
                 return False, eligibility_reason(eligibility)
-            # Must have a source command
             source = dl.left if direction == _Direction.LEFT_TO_RIGHT else dl.right
             if source is None:
                 return False, "No source command on selected line"
@@ -447,101 +437,33 @@ class DiffWindow(QMainWindow):
         if loc_id is None:
             return
 
-        if direction == _Direction.LEFT_TO_RIGHT:
-            target_backend = self._right_backend
-        else:
-            target_backend = self._left_backend
+        diff = self._full_diff if self._full_diff is not None else self._diff_model.location_diff
+        if diff is None:
+            return
 
-        target_event = target_backend.get_script(loc_id)
+        left_to_right = direction == _Direction.LEFT_TO_RIGHT
+        source_backend = self._left_backend if left_to_right else self._right_backend
+        target_backend = self._right_backend if left_to_right else self._left_backend
+        if source_backend is None or target_backend is None:
+            return
 
-        # Sort lines by target address descending so modifications/deletions
-        # don't shift addresses of subsequent operations.
-        # Insertion-only lines (no target address) are sorted by source address
-        # descending: processing last-to-first means each insert goes to the
-        # same slot, stacking them into correct forward order.
-        def sort_key(dl: DiffLine) -> int:
-            if direction == _Direction.LEFT_TO_RIGHT:
-                target_addr = dl.right_address
-                source_addr = dl.left_address
-            else:
-                target_addr = dl.left_address
-                source_addr = dl.right_address
-            if target_addr is not None:
-                return target_addr
-            return source_addr if source_addr is not None else -1
+        source_script = source_backend.get_script(loc_id)
+        target_script = target_backend.get_script(loc_id)
 
-        sorted_lines = sorted(lines, key=sort_key, reverse=True)
+        try:
+            copy_diff_lines(
+                diff,
+                lines,
+                source_script,
+                target_script,
+                left_to_right=left_to_right,
+            )
+            target_backend.write_script(loc_id)
+        except (CompileError, ValueError) as e:
+            self._status_bar.showMessage(f"Copy failed: {e}")
+            return
 
-        for dl in sorted_lines:
-            self._copy_single_line(dl, direction, target_event)
-
-        target_backend.write_script(loc_id)
         self._compute_and_display(loc_id)
-
-    def _copy_single_line(self, dl: DiffLine, direction: _Direction, target_event) -> None:
-        """Copy a single DiffLine's command into the target Event."""
-        if direction == _Direction.LEFT_TO_RIGHT:
-            source_cmd = dl.left
-            target_address = dl.right_address
-        else:
-            source_cmd = dl.right
-            target_address = dl.left_address
-
-        source_bytes = source_cmd.to_bytearray()
-
-        if dl.status == DiffStatus.MODIFIED:
-            target_event.delete_commands(target_address, 1)
-            target_event.insert_commands(source_bytes, target_address)
-
-        elif dl.status == DiffStatus.LEFT_ONLY and direction == _Direction.LEFT_TO_RIGHT:
-            insert_addr = self._find_insertion_address(dl, direction, target_event)
-            if insert_addr is not None:
-                target_event.insert_commands(source_bytes, insert_addr)
-
-        elif dl.status == DiffStatus.RIGHT_ONLY and direction == _Direction.RIGHT_TO_LEFT:
-            insert_addr = self._find_insertion_address(dl, direction, target_event)
-            if insert_addr is not None:
-                target_event.insert_commands(source_bytes, insert_addr)
-
-        elif dl.status == DiffStatus.LEFT_ONLY and direction == _Direction.RIGHT_TO_LEFT:
-            if target_address is not None:
-                target_event.delete_commands(target_address, 1)
-
-        elif dl.status == DiffStatus.RIGHT_ONLY and direction == _Direction.LEFT_TO_RIGHT:
-            if target_address is not None:
-                target_event.delete_commands(target_address, 1)
-
-    def _find_insertion_address(self, dl: DiffLine, direction: _Direction, target_event) -> Optional[int]:
-        """Find where to insert a one-sided command in the target event.
-
-        Walks backwards through the parent FunctionDiff's lines to find the
-        nearest preceding line with a target-side address, then inserts after it.
-        Falls back to the function start if no preceding line is found.
-        """
-        func_diff = self._find_function_diff_for_line(dl)
-        if func_diff is None:
-            return None
-
-        line_index = None
-        for i, line in enumerate(func_diff.lines):
-            if line is dl:
-                line_index = i
-                break
-        if line_index is None:
-            return None
-
-        # Walk backwards to find a line with a target-side address
-        for i in range(line_index - 1, -1, -1):
-            prev = func_diff.lines[i]
-            if direction == _Direction.LEFT_TO_RIGHT:
-                if prev.right_address is not None and prev.right is not None:
-                    return prev.right_address + len(prev.right)
-            else:
-                if prev.left_address is not None and prev.left is not None:
-                    return prev.left_address + len(prev.left)
-
-        # No preceding line found — insert at function start
-        return target_event.get_function_start(func_diff.object_index, func_diff.function_index)
 
     def _on_scan_all(self) -> None:
         """Scan all common locations and show which ones differ."""

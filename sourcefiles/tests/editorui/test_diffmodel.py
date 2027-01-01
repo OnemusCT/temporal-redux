@@ -5,12 +5,12 @@ from PyQt6.QtCore import Qt
 from editorui.diffmodel import DiffColumn, DiffModel, _COLOR_EQUAL, _COLOR_MODIFIED
 from editorui.eventdiff import DiffStatus, compute_location_diff
 from jetsoftime.eventcommand import EventCommand, Platform
-from tests.helpers import build_event_from_map
+from tests.helpers import build_script_from_map
 
 
 def _make_diff_model(left_funcs, right_funcs, num_objects=1, platform=Platform.SNES, right_read_only=False):
-    left = build_event_from_map(num_objects, left_funcs, platform)
-    right = build_event_from_map(num_objects, right_funcs, platform)
+    left = build_script_from_map(num_objects, left_funcs, platform)
+    right = build_script_from_map(num_objects, right_funcs, platform)
     diff = compute_location_diff(left, right, 0, right_read_only=right_read_only)
     model = DiffModel()
     model.set_diff(diff)
@@ -102,6 +102,19 @@ class TestDisplayDataAndColors:
         row = _find_row_with_status(model, parent, "<")
         assert model.data(model.index(row, DiffColumn.RIGHT_COMMAND, parent), Qt.ItemDataRole.DisplayRole) == ""
         assert model.data(model.index(row, DiffColumn.RIGHT_ADDRESS, parent), Qt.ItemDataRole.DisplayRole) == ""
+
+    def test_nested_conditional_body_is_indented(self):
+        body = EventCommand.script_speed(5)
+        if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=len(body) + 1)
+        cmds = [if_cmd, body, EventCommand.return_cmd()]
+        model, _ = _make_diff_model({(0, 0): cmds}, {(0, 0): cmds})
+        parent = model.index(0, 0)
+        if_text = model.data(model.index(0, DiffColumn.LEFT_COMMAND, parent), Qt.ItemDataRole.DisplayRole)
+        body_text = model.data(model.index(1, DiffColumn.LEFT_COMMAND, parent), Qt.ItemDataRole.DisplayRole)
+        ret_text = model.data(model.index(2, DiffColumn.LEFT_COMMAND, parent), Qt.ItemDataRole.DisplayRole)
+        assert not if_text.startswith("  ")
+        assert body_text.startswith("  ")
+        assert not ret_text.startswith("  ")
 
 
 class TestHeadersAndAccessors:
