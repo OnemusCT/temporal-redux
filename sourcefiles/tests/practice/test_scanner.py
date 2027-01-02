@@ -9,8 +9,7 @@ from eventast import (
     RawConditionalNode,
 )
 from gamebackend import SnesBackend
-from jetsoftime.eventcommand import EventCommand, Operation
-from jetsoftime.eventfunction import EventFunction
+from jetsoftime.eventcommand import EventCommand, Operation, Platform
 
 from practice.scanner import (
     MalformedPracticeGuardError,
@@ -20,7 +19,7 @@ from practice.scanner import (
     is_unscannable_location,
     scan_backend_for_save_states,
 )
-from tests.helpers import StubBackend, build_script as _build_script
+from tests.helpers import StubBackend
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 _PRACTICE_US_ROM = _REPO_ROOT / "Chrono Trigger Practice.smc"
@@ -42,13 +41,37 @@ def _mem_copy_dest(command: EventCommand) -> int:
     return command.args[0] | (command.args[1] << 16)
 
 
-def test_finds_single_segment_with_mem_copy():
-    body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x64, 0x00])))
-    startup = EventFunction()
-    startup.add_if(_practice_guard(), body)
-    startup.add(EventCommand.return_cmd())
+def _build_guarded_script(
+    *blocks: tuple[EventCommand, list[EventCommand]],
+    extra_plain_prefix_object: bool = False,
+) -> EventScript:
+    """Build an EventScript whose Startup (on Obj 0, or Obj 1 when
+    `extra_plain_prefix_object=True`) holds the given `(condition, body_cmds)`
+    blocks followed by a trailing Return."""
+    script = EventScript()
+    if extra_plain_prefix_object:
+        script.append_object()
+    obj_idx = script.append_object([])
+    f0 = script.get_owned_function(obj_idx, 0)
+    stmts = [
+        ConditionalNode(
+            script.allocate_node_id(),
+            cond,
+            [script.make_statement(cmd) for cmd in body_cmds],
+        )
+        for cond, body_cmds in blocks
+    ]
+    stmts.append(script.make_statement(EventCommand.return_cmd()))
+    script.insert_statements(f0, 0, stmts)
+    return script
 
-    segments = find_practice_segments(_build_script(startup))
+
+def test_finds_single_segment_with_mem_copy():
+    script = _build_guarded_script(
+        (_practice_guard(), [EventCommand.mem_copy(0x7E2603, bytearray([0x64, 0x00]))]),
+    )
+
+    segments = find_practice_segments(script)
 
     assert len(segments) == 1
     assert isinstance(segments[0].guard_node, ConditionalNode)
@@ -62,15 +85,12 @@ def test_finds_single_segment_with_mem_copy():
 def test_finds_multiple_segments_in_execution_order():
     """Mirrors the real ROM: state too large for one 0xFF-byte jump gets split
     across several consecutive guarded blocks."""
-    first_body = EventFunction().add(EventCommand.mem_copy(0x7E2600, bytearray([0x01])))
-    second_body = EventFunction().add(EventCommand.mem_copy(0x7F0050, bytearray([0x02])))
+    script = _build_guarded_script(
+        (_practice_guard(), [EventCommand.mem_copy(0x7E2600, bytearray([0x01]))]),
+        (_practice_guard(), [EventCommand.mem_copy(0x7F0050, bytearray([0x02]))]),
+    )
 
-    startup = EventFunction()
-    startup.add_if(_practice_guard(), first_body)
-    startup.add_if(_practice_guard(), second_body)
-    startup.add(EventCommand.return_cmd())
-
-    segments = find_practice_segments(_build_script(startup))
+    segments = find_practice_segments(script)
 
     assert len(segments) == 2
     addresses = [
@@ -82,21 +102,19 @@ def test_finds_multiple_segments_in_execution_order():
 
 
 def test_ignores_guard_on_different_address():
-    body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x64])))
-    startup = EventFunction()
-    startup.add_if(_other_guard(), body)
-    startup.add(EventCommand.return_cmd())
+    script = _build_guarded_script(
+        (_other_guard(), [EventCommand.mem_copy(0x7E2603, bytearray([0x64]))]),
+    )
 
-    assert find_practice_segments(_build_script(startup)) == []
+    assert find_practice_segments(script) == []
 
 
 def test_ignores_practice_guard_with_no_mem_copy():
-    body = EventFunction().add(EventCommand.return_cmd())
-    startup = EventFunction()
-    startup.add_if(_practice_guard(), body)
-    startup.add(EventCommand.return_cmd())
+    script = _build_guarded_script(
+        (_practice_guard(), [EventCommand.return_cmd()]),
+    )
 
-    assert find_practice_segments(_build_script(startup)) == []
+    assert find_practice_segments(script) == []
 
 
 def test_empty_script_has_no_segments():
@@ -107,15 +125,12 @@ def test_separates_save_states_by_guard_value():
     """A room reachable at two entry points carries one guarded block set
     per entry point, distinguished only by the value compared against.
     They hold different data and must never be merged into one state."""
-    first_body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0xAA])))
-    second_body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0xBB])))
+    script = _build_guarded_script(
+        (_practice_guard(), [EventCommand.mem_copy(0x7E2603, bytearray([0xAA]))]),
+        (_practice_guard(value=2), [EventCommand.mem_copy(0x7E2603, bytearray([0xBB]))]),
+    )
 
-    startup = EventFunction()
-    startup.add_if(_practice_guard(), first_body)
-    startup.add_if(_practice_guard(value=2), second_body)
-    startup.add(EventCommand.return_cmd())
-
-    save_states = find_practice_save_states(_build_script(startup), 0x070, "Truce Canyon")
+    save_states = find_practice_save_states(script, 0x070, "Truce Canyon")
 
     assert [state.guard_value for state in save_states] == [1, 2]
     assert [state.key for state in save_states] == [(0x070, 1), (0x070, 2)]
@@ -127,28 +142,22 @@ def test_ignores_guard_on_value_zero():
     """Value 0 is the flag's cleared/default state -- 'arrived through
     normal gameplay' -- so a block gated on it is ordinary game code, not
     practice-hack state setup, and must never be treated as editable."""
-    body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x64])))
-    startup = EventFunction()
-    startup.add_if(_practice_guard(value=0), body)
-    startup.add(EventCommand.return_cmd())
+    script = _build_guarded_script(
+        (_practice_guard(value=0), [EventCommand.mem_copy(0x7E2603, bytearray([0x64]))]),
+    )
 
-    assert find_practice_segments(_build_script(startup)) == []
+    assert find_practice_segments(script) == []
 
 
 def test_finds_segments_outside_object_zero_startup():
     """A second save state can live in an unrelated object/function (seen
     at object 8 / function 4 on the real ROM), so every object's every
     function is searched -- not just Object 0's Startup."""
-    plain_startup = EventFunction()
-    plain_startup.add(EventCommand.return_cmd())
-
-    other_body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x77])))
-    other_function = EventFunction()
-    other_function.add_if(_practice_guard(value=2), other_body)
-    other_function.add(EventCommand.return_cmd())
-
     # Two objects: Object 0 holds the plain startup; Object 1 holds the guarded block.
-    script = _build_script([{0: plain_startup}, {0: other_function}])
+    script = _build_guarded_script(
+        (_practice_guard(value=2), [EventCommand.mem_copy(0x7E2603, bytearray([0x77]))]),
+        extra_plain_prefix_object=True,
+    )
 
     segments = find_practice_segments(script)
 
@@ -199,6 +208,43 @@ def test_misaligned_practice_guard_raises_error():
         find_practice_segments(script)
 
 
+def test_nested_misaligned_practice_guard_inside_valid_guard_raises_error():
+    script = EventScript()
+    script.append_object([])
+    f0 = script.get_owned_function(0, 0)
+
+    mc_bad = script.make_statement(EventCommand.mem_copy(0x7F0050, bytearray(range(20))))
+    nested_raw = RawConditionalNode(
+        node_id=script.allocate_node_id(),
+        condition=_practice_guard(value=1),
+        target=MidInstructionTarget(mc_bad.node_id, 14),
+    )
+    outer_guard = ConditionalNode(
+        script.allocate_node_id(),
+        _practice_guard(value=1),
+        [nested_raw, mc_bad],
+    )
+    script.insert_statements(f0, 0, [outer_guard, script.make_statement(EventCommand.return_cmd())])
+
+    with pytest.raises(MalformedPracticeGuardError):
+        find_practice_segments(script)
+
+
+def test_pc_script_returns_no_practice_segments():
+    pc_script = EventScript(platform=Platform.PC)
+    pc_script.append_object([])
+    f0 = pc_script.get_owned_function(0, 0)
+    # PC 0x4E has only 3 args [dest(2), len(2), blob] — must never crash scanner
+    pc_mc = EventCommand.mem_copy(0x7E2603, bytearray([0x11]))
+    pc_mc.arg_lens = [2, 2, 1]
+    pc_mc.num_args = 3
+    pc_mc.args = [0x2603, 3, bytearray([0x11])]
+    cond = ConditionalNode(pc_script.allocate_node_id(), _practice_guard(), [pc_script.make_statement(pc_mc)])
+    pc_script.insert_statements(f0, 0, [cond, pc_script.make_statement(EventCommand.return_cmd())])
+
+    assert find_practice_segments(pc_script) == []
+
+
 def test_scan_backend_bails_out_of_location_with_misaligned_practice_guard():
     """When scanning a backend, a location with a misaligned practice guard
     warns and is skipped entirely without disrupting other valid locations."""
@@ -217,11 +263,9 @@ def test_scan_backend_bails_out_of_location_with_misaligned_practice_guard():
         bad_f0, 0, [valid_guard, raw_guard, mc_bad, bad_script.make_statement(EventCommand.return_cmd())]
     )
 
-    good_body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x64])))
-    good_startup = EventFunction()
-    good_startup.add_if(_practice_guard(), good_body)
-    good_startup.add(EventCommand.return_cmd())
-    good_script = _build_script(good_startup)
+    good_script = _build_guarded_script(
+        (_practice_guard(), [EventCommand.mem_copy(0x7E2603, bytearray([0x64]))]),
+    )
 
     backend = StubBackend(
         {0: bad_script, 1: good_script},
@@ -245,15 +289,10 @@ def test_is_unscannable_location():
 
 
 def test_scan_backend_skips_unscannable_locations_and_collects_hits():
-    body = EventFunction().add(EventCommand.mem_copy(0x7E2603, bytearray([0x64])))
-    startup = EventFunction()
-    startup.add_if(_practice_guard(), body)
-    startup.add(EventCommand.return_cmd())
-    practice_script = _build_script(startup)
-
-    plain_startup = EventFunction()
-    plain_startup.add(EventCommand.return_cmd())
-    plain_script = _build_script(plain_startup)
+    practice_script = _build_guarded_script(
+        (_practice_guard(), [EventCommand.mem_copy(0x7E2603, bytearray([0x64]))]),
+    )
+    plain_script = _build_guarded_script()
 
     class _BadPacketBackend(StubBackend):
         def get_script(self, location_id):

@@ -280,3 +280,59 @@ def test_switching_location_with_pending_edits_handles_choice(
     script_a = backend._events[0]
     cmd = script_a.get_owned_function(0, 0).body[0].command
     assert bytes(cmd.args[3]) == bytes([expected_byte])
+
+
+def test_show_location_and_save_survive_transaction_rollback_detaching_nodes(window):
+    """If a transaction rolls back on the shared EventScript (e.g. from EventViewer),
+    PracticeSaveStateWindow must re-bind live nodes instead of showing stale bytes."""
+    window._address_index = build_address_index([
+        MemoryFieldDef(0x7E2603, 1, 0xFF, "Test Value"),
+    ])
+    script, mc_node = build_mem_copy_script(0x7E2603, [0x05])
+    backend = StubBackend({0: script}, locations=[(0, "Test Room")])
+    window._backend = backend
+    window._save_states = {(0, 1): make_save_state(mc_node, location_id=0, location_name="Test Room")}
+    window._show_location((0, 1))
+
+    # Roll back a transaction on the shared script so `mc_node` becomes detached
+    try:
+        with script.transaction():
+            raise RuntimeError("abort")
+    except RuntimeError:
+        pass
+
+    window._field_widgets[0][1].setValue(0x77)
+    window._on_save()
+
+    live_bytes = bytes(script.get_owned_function(0, 0).body[0].command.args[3])
+    assert live_bytes == bytes([0x77])
+    # Display must refresh from the live updated bytes (0x77), not the detached 0x05 node
+    assert window._field_widgets[0][1].value() == 0x77
+
+
+def test_on_save_write_failure_discards_and_warns(window, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    window._address_index = build_address_index([
+        MemoryFieldDef(0x7E2603, 1, 0xFF, "Test Value"),
+    ])
+    script, mc_node = build_mem_copy_script(0x7E2603, [0x05])
+    backend = StubBackend(
+        {0: script},
+        locations=[(0, "Test Room")],
+        write_error=RuntimeError("ROM full"),
+    )
+    window._backend = backend
+    window._save_states = {(0, 1): make_save_state(mc_node, location_id=0, location_name="Test Room")}
+    window._show_location((0, 1))
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *a, **k: warnings.append(a))
+
+    window._field_widgets[0][1].setValue(0x42)
+    window._on_save()
+
+    assert len(warnings) == 1
+    assert backend.discarded_locations == [0]
+    assert backend.saved_paths == []
+    assert "Save failed" in window._status_label.text()

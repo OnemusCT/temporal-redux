@@ -246,8 +246,8 @@ class GotoNode(Statement):
 class RawConditionalNode(Statement):
     """Flat fallback for misaligned or overlapping conditionals in existing ROMs.
 
-    Allows lossless round-trip on hand-hacked scripts (e.g. Practice Loc 0x013)
-    without corrupting surrounding commands.
+    Allows lossless round-trip on hand-hacked scripts with non-hierarchical
+    conditionals without corrupting surrounding commands.
     """
     condition: EventCommand
     target: JumpTarget

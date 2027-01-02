@@ -141,47 +141,47 @@ class TestQtModelInterface:
         qtmodeltester.check(model)
 
     def test_rows_inserted_signal_on_flat_insert(self, qtbot, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         with qtbot.waitSignal(model.rowsInserted, timeout=100) as blocker:
-            model.insert_command(f0, 0, EventCommand.script_speed(1), start)
+            model.insert_command(f0, 0, EventCommand.script_speed(1))
         parent_idx, first, last = blocker.args
         assert parent_idx == f0
         assert (first, last) == (0, 0)
 
     def test_rows_inserted_signal_on_child_insert(self, qtbot, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=0)
-        model.insert_command(f0, 0, if_cmd, start)
+        model.insert_command(f0, 0, if_cmd)
         cond_idx = model.index(0, 0, f0)
 
         with qtbot.waitSignal(model.rowsInserted, timeout=100) as blocker:
-            model.insert_command(cond_idx, 0, EventCommand.return_cmd(), start + len(if_cmd))
+            model.insert_command(cond_idx, 0, EventCommand.return_cmd())
         parent_idx, first, last = blocker.args
         assert parent_idx == cond_idx
         assert (first, last) == (0, 0)
 
     def test_rows_removed_signal_on_delete(self, qtbot, minimal_model):
-        model, _, f0, start = minimal_model
-        model.insert_command(f0, 0, EventCommand.script_speed(1), start)
+        model, _, f0, _ = minimal_model
+        model.insert_command(f0, 0, EventCommand.script_speed(1))
         with qtbot.waitSignal(model.rowsRemoved, timeout=100) as blocker:
             model.delete_command(model.index(0, 0, f0))
         parent_idx, _, _ = blocker.args
         assert parent_idx == f0
 
     def test_data_changed_signal_on_update(self, qtbot, minimal_model):
-        model, _, f0, start = minimal_model
-        model.insert_command(f0, 0, EventCommand.script_speed(1), start)
+        model, _, f0, _ = minimal_model
+        model.insert_command(f0, 0, EventCommand.script_speed(1))
         item = model.index(0, 0, f0).internalPointer()
         with qtbot.waitSignal(model.dataChanged, timeout=100):
             model.update_command(item, EventCommand.script_speed(3))
 
     def test_data_roles_flags_and_headers(self, minimal_model):
         model, _, f0, start = minimal_model
-        model.insert_command(f0, 0, EventCommand.script_speed(1), start)
+        model.insert_command(f0, 0, EventCommand.script_speed(1))
 
         idx0 = model.index(0, 0, f0)
         idx1 = model.index(0, 1, f0)
-        assert model.data(idx0, Qt.ItemDataRole.DisplayRole) == f"0x{start:x}"
+        assert model.data(idx0, Qt.ItemDataRole.DisplayRole) == f"0x{start:02X}"
         text = model.data(idx1, Qt.ItemDataRole.DisplayRole)
         assert isinstance(text, str) and len(text) > 0
         assert model.data(QModelIndex(), Qt.ItemDataRole.DisplayRole) is None
@@ -205,8 +205,7 @@ class TestQtModelInterface:
 
         assert model.rowCount(f0) == 2  # Pause, Return (no Idle separator yet)
 
-        ret_item = model.index(1, 0, f0).internalPointer()
-        model.insert_command(f0, 2, c_idle, ret_item.address + len(ret_item.command))
+        model.insert_command(f0, 2, c_idle)
         assert model.rowCount(f0) == 4  # Pause, Return, --- Idle ---, Speed
         sep_idx = model.index(2, 0, f0)
         assert sep_idx.internalPointer().is_section_label
@@ -237,7 +236,7 @@ class TestCommandCrud:
         model, _, f0, start = minimal_model
         pause = EventCommand.pause(1)  # 1 byte
         ret = EventCommand.return_cmd()
-        assert model.insert_command(f0, 0, pause, start)
+        assert model.insert_command(f0, 0, pause)
 
         assert model.rowCount(f0) == 2
         child0 = model.index(0, 0, f0).internalPointer()
@@ -254,8 +253,8 @@ class TestCommandCrud:
         model, _, f0, start = minimal_model
         existing = EventCommand.end_cmd()       # 1 byte
         new_cmd = EventCommand.script_speed(1)  # 2 bytes
-        model.insert_command(f0, 0, existing, start)
-        model.insert_command(f0, 0, new_cmd, start)
+        model.insert_command(f0, 0, existing)
+        model.insert_command(f0, 0, new_cmd)
 
         first = model.index(0, 0, f0).internalPointer()
         second = model.index(1, 0, f0).internalPointer()
@@ -275,8 +274,8 @@ class TestCommandCrud:
     ):
         model, _, f0, start = minimal_model
         follower = EventCommand.end_cmd()
-        model.insert_command(f0, 0, initial_cmd, start)
-        model.insert_command(f0, 1, follower, start + len(initial_cmd))
+        model.insert_command(f0, 0, initial_cmd)
+        model.insert_command(f0, 1, follower)
 
         item = model.index(0, 0, f0).internalPointer()
         model.update_command(item, updated_cmd)
@@ -321,13 +320,13 @@ class TestConditionalsAndNesting:
     (so an empty conditional has jump_bytes == 1)."""
 
     def test_insert_and_delete_child_syncs_conditional_jump_and_script_data(self, minimal_model):
-        model, event, f0, start = minimal_model
+        model, event, f0, _ = minimal_model
         # Initial state:
         # 0x20: Return
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=0)
         child_cmd = EventCommand.end_cmd()  # 1 byte
-        model.insert_command(f0, 0, if_cmd, start)
-        model.insert_command(model.index(0, 0, f0), 0, child_cmd, start + len(if_cmd))
+        model.insert_command(f0, 0, if_cmd)
+        model.insert_command(model.index(0, 0, f0), 0, child_cmd)
         # 0x20: If(!has_item(Wood Sword))       [3B, jump=2 -> 0x24]
         # 0x23:   End                           [1B]
         # 0x24: Return
@@ -375,8 +374,7 @@ class TestConditionalsAndNesting:
         assert jumps == (8, 5, 2)
 
         # Insert 2B command inside innermost block -> all three jumps +2
-        leaf_item = model.index(0, 0, i3).internalPointer()
-        model.insert_command(i3, 1, EventCommand.script_speed(5), leaf_item.address + len(leaf))
+        model.insert_command(i3, 1, EventCommand.script_speed(5))
         # 0x20: If(Storyline < 0x01)                       [jump=10 -> 0x2C]
         # 0x23:   If(Storyline < 0x02)                     [jump=7  -> 0x2C]
         # 0x26:     If(Storyline < 0x03)                   [jump=4  -> 0x2C]
@@ -475,9 +473,9 @@ class TestConditionalsAndNesting:
 
 class TestCopyCutPaste:
     def test_copy_produces_independent_command(self, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         cmd = EventCommand.script_speed(1)
-        model.insert_command(f0, 0, cmd, start)
+        model.insert_command(f0, 0, cmd)
         # 0x20: Set script speed to 01          [2B]
         # 0x22: Return
 
@@ -491,11 +489,11 @@ class TestCopyCutPaste:
         assert copied_item.command == cmd
 
     def test_copy_conditional_includes_independent_children(self, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         if_cmd = EventCommand.if_has_item(item_id=5, jump_bytes=0)
         child = EventCommand.end_cmd()
-        model.insert_command(f0, 0, if_cmd, start)
-        model.insert_command(model.index(0, 0, f0), 0, child, start + len(if_cmd))
+        model.insert_command(f0, 0, if_cmd)
+        model.insert_command(model.index(0, 0, f0), 0, child)
         # 0x20: If(!has_item(Red Katana))       [3B, jump=2 -> 0x24]
         # 0x23:   End                           [1B]
         # 0x24: Return
@@ -512,11 +510,11 @@ class TestCopyCutPaste:
         assert if_item.children[0].command.args != [0xFF]
 
     def test_cut_and_paste_reorders_commands(self, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         cmd1 = EventCommand.pause(1)
         cmd2 = EventCommand.end_cmd()
-        model.insert_command(f0, 0, cmd1, start)
-        model.insert_command(f0, 1, cmd2, start + len(cmd1))
+        model.insert_command(f0, 0, cmd1)
+        model.insert_command(f0, 1, cmd2)
         # 0x20: Pause for 1 second              [1B]
         # 0x21: End                             [1B]
         # 0x22: Return
@@ -537,11 +535,11 @@ class TestCopyCutPaste:
         assert model.index(1, 0, f0).internalPointer().command == cmd1
 
     def test_paste_inserts_after_target_at_correct_address(self, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         cmd1 = EventCommand.script_speed(1)  # 2 bytes
         cmd2 = EventCommand.end_cmd()        # 1 byte
-        model.insert_command(f0, 0, cmd1, start)
-        model.insert_command(f0, 1, cmd2, start + len(cmd1))
+        model.insert_command(f0, 0, cmd1)
+        model.insert_command(f0, 1, cmd2)
         # 0x20: Set script speed to 01          [2B]
         # 0x22: End                             [1B]
         # 0x23: Return
@@ -559,15 +557,14 @@ class TestCopyCutPaste:
         assert pasted.address == cmd2_item.address + len(cmd2_item.command)
 
     def test_paste_onto_conditional_inserts_as_first_child(self, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         if_cmd = EventCommand.if_has_item(item_id=5, jump_bytes=0)
         existing_child = EventCommand.end_cmd()
         dummy = EventCommand.pause(1)
 
-        model.insert_command(f0, 0, if_cmd, start)
-        child_addr = start + len(if_cmd)
-        model.insert_command(model.index(0, 0, f0), 0, existing_child, child_addr)
-        model.insert_command(f0, 1, dummy, child_addr + len(existing_child))
+        model.insert_command(f0, 0, if_cmd)
+        model.insert_command(model.index(0, 0, f0), 0, existing_child)
+        model.insert_command(f0, 1, dummy)
         # 0x20: If(!has_item(Red Katana))       [3B, jump=2 -> 0x24]
         # 0x23:   End                           [1B]
         # 0x24: Pause for 1 second              [1B]
@@ -692,11 +689,11 @@ class TestCopyCutPaste:
 
 class TestDragDrop:
     def test_drag_drop_moves_commands(self, minimal_model):
-        model, _, f0, start = minimal_model
+        model, _, f0, _ = minimal_model
         cmd1 = EventCommand.pause(1)
         cmd2 = EventCommand.end_cmd()
-        model.insert_command(f0, 0, cmd1, start)
-        model.insert_command(f0, 1, cmd2, start + len(cmd1))
+        model.insert_command(f0, 0, cmd1)
+        model.insert_command(f0, 1, cmd2)
         # 0x20: Pause for 1 second              [1B]
         # 0x21: End                             [1B]
         # 0x22: Return
@@ -711,11 +708,11 @@ class TestDragDrop:
         assert model.index(1, 0, f0).internalPointer().command == cmd1
 
     def test_drop_into_conditional_syncs_script_data(self, minimal_model):
-        model, event, f0, start = minimal_model
+        model, event, f0, _ = minimal_model
         if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=0)
         to_drop = EventCommand.end_cmd()
-        model.insert_command(f0, 0, if_cmd, start)
-        model.insert_command(f0, 1, to_drop, start + len(if_cmd))
+        model.insert_command(f0, 0, if_cmd)
+        model.insert_command(f0, 1, to_drop)
         # 0x20: If(!has_item(Wood Sword))       [3B, jump=1 -> 0x23]
         # 0x23: End                             [1B]
         # 0x24: Return
@@ -1026,9 +1023,7 @@ class TestDragDrop:
         if_item = if_index.internalPointer()
         cl_command = cl_index.internalPointer().command.copy()
         model.delete_command(cl_index)
-        model.insert_command(
-            model.get_index_for_item(if_item), 0, cl_command, if_item.address + len(if_item.command)
-        )
+        model.insert_command(model.get_index_for_item(if_item), 0, cl_command)
         # After moving Change Location inside the If:
         #   If(...)
         #     Change Location(...)
@@ -1057,9 +1052,7 @@ class TestDragDrop:
         if_item = if_index.internalPointer()
         cl_command = cl_index.internalPointer().command.copy()
         model.delete_command(cl_index)
-        model.insert_command(
-            model.get_index_for_item(if_item), 0, cl_command, if_item.address + len(if_item.command)
-        )
+        model.insert_command(model.get_index_for_item(if_item), 0, cl_command)
 
         after = _snapshot_unrelated_jumps(model, last_obj_row)
         corrupted = {a: (before[a], after.get(a)) for a in before if before[a] != after.get(a)}
@@ -1218,3 +1211,63 @@ class TestAstModelGuarantees:
             model.delete_command(model.index(0, 0, f0))
         assert bytes(script.to_packet_bytes()) == snap
         assert model.rowCount(f0) == 1
+
+    def test_drop_mime_data_catches_compile_errors_and_emits_signal(self, qtbot):
+        """Dragging the sole command out of a function or overflowing a conditional
+        must return False, roll back, and emit editError rather than raising into Qt."""
+        ret = EventCommand.return_cmd()
+        script = build_script([{0: [ret], 1: [EventCommand.pause(1), ret]}])
+        model = make_command_model(script)
+        obj0 = model.index(0, 0, QModelIndex())
+        f0 = model.index(0, 0, obj0)
+        f1 = model.index(1, 0, obj0)
+
+        snap = bytes(script.to_packet_bytes())
+        mime = model.mimeData([model.index(0, 0, f0)])
+        with qtbot.waitSignal(model.editError, timeout=100) as blocker:
+            ok = model.dropMimeData(mime, Qt.DropAction.MoveAction, -1, 0, f1)
+        assert ok is False
+        assert "empty" in blocker.args[0].lower()
+        assert bytes(script.to_packet_bytes()) == snap
+        assert model._drag_items == []
+
+        # Also test JumpRangeError on drag-into-full-conditional
+        filler = [EventCommand.script_speed(1) for _ in range(127)]  # 254B max
+        if_cmd = EventCommand.if_has_item(item_id=1, jump_bytes=255)
+        extra = EventCommand.pause(1)
+        script2 = build_script([if_cmd, *filler, extra, ret])
+        model2 = make_command_model(script2)
+        f0_2 = _func0_idx(model2)
+        snap2 = bytes(script2.to_packet_bytes())
+        mime2 = model2.mimeData([model2.index(1, 0, f0_2)])
+        with qtbot.waitSignal(model2.editError, timeout=100) as blocker2:
+            ok2 = model2.dropMimeData(mime2, Qt.DropAction.MoveAction, -1, 0, model2.index(0, 0, f0_2))
+        assert ok2 is False
+        assert "out of range" in blocker2.args[0].lower()
+        assert bytes(script2.to_packet_bytes()) == snap2
+
+    def test_same_script_copy_delete_target_then_paste_falls_back_cleanly(self):
+        """Copying a Goto, deleting its external target, and pasting back into the
+        same script must fall back to RawRelativeTarget instead of DanglingJumpError."""
+        c1 = EventCommand.script_speed(1)  # 2B at 0x20
+        jmp = EventCommand.jump_back(3)    # 2B at 0x22 -> 0x20 (c1)
+        ret = EventCommand.return_cmd()
+        script = build_script([c1, jmp, ret])
+        model = make_command_model(script)
+        f0 = _func0_idx(model)
+
+        copied = model.copy_items([model.index(1, 0, f0)])
+        model.delete_command(model.index(0, 0, f0))  # deletes c1 (original target)
+
+        assert model.paste_items(copied, model.index(0, 0, f0)) is True
+        assert model.rowCount(f0) == 3
+        pasted_jmp = model.index(1, 0, f0).internalPointer()
+        assert pasted_jmp.command == EventCommand.jump_back(3)
+
+    def test_append_function_returns_allocated_func_id(self):
+        script = build_script([EventCommand.return_cmd()])
+        model = make_command_model(script)
+        assert model.append_function(0) == 3
+        assert model.append_function(0) == 4
+        model.remove_function(0, 3)
+        assert model.append_function(0) == 3

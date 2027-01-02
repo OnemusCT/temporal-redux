@@ -12,7 +12,6 @@ from eventast import CommandNode, EventScript, parse_event_script
 from jetsoftime import byteops
 from jetsoftime.ctstrings import CTString
 from jetsoftime.eventcommand import EventCommand, Platform
-from jetsoftime.eventfunction import EventFunction
 from practice.scanner import PracticeSaveState, PracticeSegment
 import temporalredux
 
@@ -27,11 +26,9 @@ SNES_REGION_USA = 0x01
 SNES_ROM_SIZE = 0x400000
 
 
-def _to_bytes(source: bytearray | bytes | EventFunction | Iterable[EventCommand]) -> bytearray:
+def _to_bytes(source: bytearray | bytes | Iterable[EventCommand]) -> bytearray:
     if isinstance(source, (bytearray, bytes)):
         return bytearray(source)
-    if isinstance(source, EventFunction):
-        return bytearray(source.get_bytearray())
     out = bytearray()
     for cmd in source:
         out.extend(cmd.to_bytearray())
@@ -40,10 +37,9 @@ def _to_bytes(source: bytearray | bytes | EventFunction | Iterable[EventCommand]
 
 def build_script(
     obj_funcs: (
-        list[dict[int, bytearray | bytes | EventFunction | Iterable[EventCommand]]]
+        list[dict[int, bytearray | bytes | Iterable[EventCommand]]]
         | bytearray
         | bytes
-        | EventFunction
         | Iterable[EventCommand]
     ),
     *,
@@ -53,8 +49,7 @@ def build_script(
     """Build a synthetic EventScript AST from per-object function bytecode or commands.
 
     `obj_funcs` may be a list of `{func_id: cmds_or_bytes}` dicts (one per object)
-    or a single command sequence / bytearray / EventFunction shorthand for a
-    1-object Startup-only script.
+    or a single command sequence / bytearray shorthand for a 1-object Startup-only script.
 
     Undefined function slots inherit the preceding defined slot's start pointer.
     """
@@ -288,7 +283,6 @@ def make_viewer(
     win.state = temporalredux.ViewerState(file=file_path, backend=backend)
     win._log = log
     win._active_location_id = None
-    win._active_location_name = ''
     win._clipboard_data = None
     win._differ_window = None
     win._practice_state_window = None

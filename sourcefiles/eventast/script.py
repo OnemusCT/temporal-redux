@@ -16,6 +16,7 @@ from eventast.compiler import compile_event_script, materialize_command
 from eventast.nodes import (
     BytesLike,
     CommandNode,
+    CompileError,
     CompiledScript,
     ConditionalNode,
     EmptyPointerStrategy,
@@ -59,22 +60,30 @@ def _remap_jump_target(
     id_map: dict[NodeId, NodeId],
     obj_uid_remap: tuple[ObjectId, ObjectId] | None = None,
     external_fallback: tuple[int, int] | None = None,
+    live_node_ids: set[NodeId] | None = None,
+    live_funcs: set[tuple[ObjectId, int]] | None = None,
 ) -> JumpTarget:
     if isinstance(target, NodeTarget):
         if target.node_id in id_map:
             return NodeTarget(id_map[target.node_id])
+        if live_node_ids is not None and target.node_id in live_node_ids:
+            return target
         if external_fallback is not None:
             return RawRelativeTarget(external_fallback[0], external_fallback[1])
         return target
     if isinstance(target, MidInstructionTarget):
         if target.node_id in id_map:
             return MidInstructionTarget(id_map[target.node_id], target.byte_offset)
+        if live_node_ids is not None and target.node_id in live_node_ids:
+            return target
         if external_fallback is not None:
             return RawRelativeTarget(external_fallback[0], external_fallback[1])
         return target
     if isinstance(target, FunctionEndTarget):
         if obj_uid_remap is not None and target.object_uid == obj_uid_remap[0]:
             return FunctionEndTarget(obj_uid_remap[1], target.func_id)
+        if live_funcs is not None and (target.object_uid, target.func_id) in live_funcs:
+            return target
         if external_fallback is not None:
             return RawRelativeTarget(external_fallback[0], external_fallback[1])
         return target
@@ -86,6 +95,8 @@ def _clone_statement(
     id_map: dict[NodeId, NodeId] | None = None,
     obj_uid_remap: tuple[ObjectId, ObjectId] | None = None,
     external_fallbacks: dict[NodeId, tuple[int, int]] | None = None,
+    live_node_ids: set[NodeId] | None = None,
+    live_funcs: set[tuple[ObjectId, int]] | None = None,
 ) -> Statement:
     """Deep-clone a Statement, optionally remapping NodeIds and jump targets."""
     new_id = id_map[stmt.node_id] if id_map is not None else stmt.node_id
@@ -98,14 +109,23 @@ def _clone_statement(
                 node_id=new_id,
                 condition=clone_command(cond),
                 body=[
-                    _clone_statement(child, id_map, obj_uid_remap, external_fallbacks)
+                    _clone_statement(
+                        child,
+                        id_map,
+                        obj_uid_remap,
+                        external_fallbacks,
+                        live_node_ids,
+                        live_funcs,
+                    )
                     for child in body
                 ],
                 zero_jump_raw=zero_raw,
             )
         case GotoNode(target=target, original_opcode=orig_op):
             remapped = (
-                _remap_jump_target(target, id_map, obj_uid_remap, fallback)
+                _remap_jump_target(
+                    target, id_map, obj_uid_remap, fallback, live_node_ids, live_funcs
+                )
                 if id_map is not None
                 else target
             )
@@ -116,7 +136,9 @@ def _clone_statement(
             )
         case RawConditionalNode(condition=cond, target=target):
             remapped = (
-                _remap_jump_target(target, id_map, obj_uid_remap, fallback)
+                _remap_jump_target(
+                    target, id_map, obj_uid_remap, fallback, live_node_ids, live_funcs
+                )
                 if id_map is not None
                 else target
             )
@@ -211,7 +233,7 @@ class EventScript:
         self._next_node_id: int = (
             max((int(stmt.node_id) for stmt in self.iter_statements()), default=-1) + 1
         )
-        self._cached_layout: ScriptLayout | None = None
+        self._cached_compiled: CompiledScript | None = None
 
     # ------------------------------------------------------------------ #
     # Internal validation guards                                         #
@@ -252,8 +274,8 @@ class EventScript:
         return nid
 
     def mark_dirty(self) -> None:
-        """Invalidate any cached ScriptLayout after an AST mutation."""
-        self._cached_layout = None
+        """Invalidate any cached compilation output after an AST mutation."""
+        self._cached_compiled = None
 
     @property
     def num_objects(self) -> int:
@@ -318,20 +340,22 @@ class EventScript:
     # ------------------------------------------------------------------ #
 
     def compile(self) -> CompiledScript:
-        """Lower the AST to bytecode and refresh the cached ScriptLayout."""
+        """Lower the AST to bytecode fresh and refresh the cached compilation."""
         compiled = compile_event_script(self)
-        self._cached_layout = compiled.layout
+        self._cached_compiled = compiled
         return compiled
 
     def layout(self) -> ScriptLayout:
         """Return the cached ScriptLayout, compiling once if dirty."""
-        if self._cached_layout is None:
-            self._cached_layout = compile_event_script(self).layout
-        return self._cached_layout
+        if self._cached_compiled is None:
+            self._cached_compiled = compile_event_script(self)
+        return self._cached_compiled.layout
 
     def to_packet_bytes(self) -> bytearray:
-        """Compile fresh and return the full packet (num_objects byte + data)."""
-        return self.compile().to_packet_bytes()
+        """Return a fresh packet bytearray (num_objects byte + data), compiling if dirty."""
+        if self._cached_compiled is None:
+            self._cached_compiled = compile_event_script(self)
+        return self._cached_compiled.to_packet_bytes()
 
     def materialize_command(self, stmt: Statement) -> EC:
         """Return `stmt`'s effective EventCommand with live compiled jump args."""
@@ -361,7 +385,7 @@ class EventScript:
         snap_passthrough = (
             bytearray(self.raw_passthrough) if self.raw_passthrough is not None else None
         )
-        snap_layout = self._cached_layout
+        snap_compiled = self._cached_compiled
         try:
             yield self
             self.compile()
@@ -372,7 +396,7 @@ class EventScript:
             self._next_obj_id = snap_next_obj
             self._next_node_id = snap_next_node
             self.raw_passthrough = snap_passthrough
-            self._cached_layout = snap_layout
+            self._cached_compiled = snap_compiled
             raise
 
     # ------------------------------------------------------------------ #
@@ -551,6 +575,10 @@ class EventScript:
     ) -> None:
         """Insert one or more Statement nodes into `container.body` at `index`."""
         self._require_mutable()
+        if not (0 <= index <= len(container.body)):
+            raise IndexError(
+                f"Insert index {index} out of range (0..{len(container.body)})"
+            )
         if not statements:
             return
         if isinstance(container, ConditionalNode):
@@ -583,7 +611,8 @@ class EventScript:
         forward/backward Gotos and mid-function links stay attached to it.
 
         - Conditional -> Conditional: updates condition, preserves body intact.
-        - Command/Goto/RawCond -> Conditional: creates empty ConditionalNode(node_id).
+        - RawConditional -> Conditional: updates condition, preserves raw jump target.
+        - Command/Goto -> Conditional: creates empty ConditionalNode(node_id).
         - Conditional -> Command/Goto: promotes old.body immediately after the new node.
         - Any -> Goto: if `target` is omitted, resolves the relative offset from `new_cmd`
           against the current layout address of `node_id`.
@@ -593,7 +622,8 @@ class EventScript:
         is_new_goto = is_goto_command(new_cmd)
 
         # Resolve implicit Goto target BEFORE mutating the AST so addresses match pre-edit layout.
-        resolved_goto_target = _sanitize_edit_target(target, stacklevel=3)
+        sanitized_target = _sanitize_edit_target(target, stacklevel=3)
+        resolved_goto_target = sanitized_target
         if is_new_goto and resolved_goto_target is None:
             lay = self.layout()
             src_addr = lay.node_offset[node_id]
@@ -612,6 +642,11 @@ class EventScript:
             old_stmt.condition = copied
             old_stmt.zero_jump_raw = False
             result: Statement = old_stmt
+        elif isinstance(old_stmt, RawConditionalNode) and is_new_cond:
+            old_stmt.condition = copied
+            if sanitized_target is not None:
+                old_stmt.target = sanitized_target
+            result = old_stmt
         else:
             if is_new_cond:
                 copied.args[-1] = 1
@@ -702,18 +737,14 @@ class EventScript:
             if stmt.node_id in deleted_set:
                 continue
             if isinstance(stmt, (GotoNode, RawConditionalNode)):
-                target_nid: NodeId | None = None
-                if isinstance(stmt.target, NodeTarget):
+                if isinstance(stmt.target, (NodeTarget, MidInstructionTarget)):
                     target_nid = stmt.target.node_id
-                elif isinstance(stmt.target, MidInstructionTarget):
-                    target_nid = stmt.target.node_id
-
-                if target_nid is not None and target_nid in deleted_set:
-                    survivor = next_survivor[target_nid]
-                    if survivor is not None:
-                        stmt.target = NodeTarget(survivor.node_id)
-                    else:
-                        stmt.target = ScriptEndTarget()
+                    if target_nid in deleted_set:
+                        survivor = next_survivor[target_nid]
+                        if survivor is not None:
+                            stmt.target = NodeTarget(survivor.node_id)
+                        else:
+                            stmt.target = ScriptEndTarget()
 
         # Retarget any mid-function StatementEntryTarget links targeting deleted nodes.
         for obj in self.objects:
@@ -800,10 +831,7 @@ class EventScript:
         # Detach from highest index to lowest per container.
         by_container: dict[int, tuple[StatementContainer, list[int]]] = {}
         for src_container, src_idx, _ in root_entries:
-            key = id(src_container)
-            if key not in by_container:
-                by_container[key] = (src_container, [])
-            by_container[key][1].append(src_idx)
+            by_container.setdefault(id(src_container), (src_container, []))[1].append(src_idx)
 
         for src_container, indices in by_container.values():
             for idx in sorted(indices, reverse=True):
@@ -843,21 +871,39 @@ class EventScript:
         statements: Sequence[Statement],
         *,
         external_fallbacks: dict[NodeId, tuple[int, int]] | None = None,
+        keep_live_targets: bool = False,
     ) -> list[Statement]:
         """Deep-clone detached Statement subtrees (e.g. clipboard entries) with fresh
         NodeIds allocated from this script.
 
         Internal jumps between statements in `statements` are remapped to the new
-        NodeIds. When `external_fallbacks` is supplied (e.g. cross-script paste),
-        external jump targets are converted to `RawRelativeTarget` using the
-        recorded `(opcode, raw_offset)` fallback instead of referencing foreign IDs.
+        NodeIds. When `external_fallbacks` is supplied, external jump targets are
+        converted to `RawRelativeTarget` using the recorded `(opcode, raw_offset)`
+        fallback—unless `keep_live_targets` is True and the referenced node or
+        function still exists in this script.
         """
         if not statements:
             return []
         id_map: dict[NodeId, NodeId] = {}
         self._alloc_fresh_ids(statements, id_map)
+        live_node_ids: set[NodeId] | None = None
+        live_funcs: set[tuple[ObjectId, int]] | None = None
+        if keep_live_targets:
+            live_node_ids = {stmt.node_id for stmt in self.iter_statements()}
+            live_funcs = {
+                (obj.uid, f_id)
+                for obj in self.objects
+                for f_id, slot in enumerate(obj.slots)
+                if isinstance(slot, OwnedFunction)
+            }
         return [
-            _clone_statement(stmt, id_map, external_fallbacks=external_fallbacks)
+            _clone_statement(
+                stmt,
+                id_map,
+                external_fallbacks=external_fallbacks,
+                live_node_ids=live_node_ids,
+                live_funcs=live_funcs,
+            )
             for stmt in statements
         ]
 
@@ -920,12 +966,17 @@ class EventScript:
         byte_delta = 2 * delta
         byte_thresh = 2 * threshold_obj_idx
         for cmd in self._iter_obj_ref_commands():
-            if delta > 0:
-                if cmd.args[0] >= byte_thresh:
-                    cmd.args[0] += byte_delta
-            else:
-                if cmd.args[0] > byte_thresh:
-                    cmd.args[0] += byte_delta
+            should_shift = (
+                cmd.args[0] >= byte_thresh if delta > 0 else cmd.args[0] > byte_thresh
+            )
+            if should_shift:
+                new_val = cmd.args[0] + byte_delta
+                if not (0 <= new_val <= 0xFF):
+                    raise CompileError(
+                        f"Object-reference operand overflow on opcode "
+                        f"0x{cmd.command:02X}: {new_val}"
+                    )
+                cmd.args[0] = new_val
 
     def _first_statement_after(self, obj_idx: int, func_id: int) -> Statement | None:
         """Return the first Statement strictly after `(obj_idx, func_id)` in script order."""
@@ -937,6 +988,12 @@ class EventScript:
                     return slot.body[0]
         return None
 
+    def _ensure_startup_owned(self, obj_idx: int) -> None:
+        """Ensure slot 0 (Startup) owns a valid function before populating a later slot."""
+        obj = self.objects[obj_idx]
+        if isinstance(obj.slots[0], EmptySlot):
+            obj.slots[0] = OwnedFunction(body=[self.make_statement(EC.return_cmd())])
+
     def append_object(
         self,
         startup_commands: Sequence[EC] | None = None,
@@ -944,7 +1001,7 @@ class EventScript:
         """Append a new ScriptObject and return its object index.
 
         When `startup_commands` is None, Startup (slot 0) is initialized with a
-        single Return (0x00) command so the object is immediately editable.
+        single Return (0x00) command so the object is immediately valid and editable.
         """
         self._require_mutable()
         self._check_object_capacity()
@@ -953,18 +1010,6 @@ class EventScript:
         startup_body = [self.make_statement(cmd) for cmd in cmds]
         slots: list[FunctionSlot] = [OwnedFunction(body=startup_body)] + [
             EmptySlot(EmptyPointerStrategy.PREV_REAL) for _ in range(FUNCTIONS_PER_OBJECT - 1)
-        ]
-        self.objects.append(ScriptObject(uid=self.allocate_object_id(), slots=slots))
-        self.mark_dirty()
-        return len(self.objects) - 1
-
-    def append_empty_object(self) -> int:
-        """Append an object with no owned bytecode yet (all slots share its entry offset)."""
-        self._require_mutable()
-        self._check_object_capacity()
-
-        slots: list[FunctionSlot] = [
-            EmptySlot(EmptyPointerStrategy.STARTUP) for _ in range(FUNCTIONS_PER_OBJECT)
         ]
         self.objects.append(ScriptObject(uid=self.allocate_object_id(), slots=slots))
         self.mark_dirty()
@@ -1088,9 +1133,6 @@ class EventScript:
         self,
         obj_idx: int,
         func_id: int,
-        *,
-        clear_entry_links: bool = True,
-        keep_node_ids: set[NodeId] | None = None,
     ) -> None:
         """Retarget any jumps/links pointing into an OwnedFunction before removing/replacing it."""
         obj = self.objects[obj_idx]
@@ -1098,16 +1140,9 @@ class EventScript:
         if not isinstance(slot, OwnedFunction):
             return
 
-        owned_ids = [
-            stmt.node_id
-            for stmt in _walk_statements(slot.body)
-            if keep_node_ids is None or stmt.node_id not in keep_node_ids
-        ]
+        owned_ids = [stmt.node_id for stmt in _walk_statements(slot.body)]
         if owned_ids:
             self.delete_nodes(owned_ids)
-
-        if not clear_entry_links:
-            return
 
         next_after = self._first_statement_after(obj_idx, func_id)
         end_fallback: JumpTarget = (
@@ -1135,6 +1170,7 @@ class EventScript:
         """Initialize the first empty arbitrary function slot (3..15) with a Return command."""
         self._require_mutable()
         self._validate_obj_idx(obj_idx)
+        self._ensure_startup_owned(obj_idx)
         obj = self.objects[obj_idx]
         first_empty = next(
             (f for f in range(3, FUNCTIONS_PER_OBJECT) if isinstance(obj.slots[f], EmptySlot)),
@@ -1151,6 +1187,8 @@ class EventScript:
         self._require_mutable()
         self._validate_obj_idx(obj_idx)
         self._validate_func_id(func_id)
+        if func_id > 0:
+            self._ensure_startup_owned(obj_idx)
         obj = self.objects[obj_idx]
         if isinstance(obj.slots[func_id], OwnedFunction):
             raise ValueError("Function already has its own bytecode.")
@@ -1189,19 +1227,76 @@ class EventScript:
         self._validate_func_id(func_id)
         new_body = list(statements)
         becomes_empty = not new_body and func_id > 0
+        if becomes_empty:
+            self._clear_owned_slot_refs(obj_idx, func_id)
+            self.objects[obj_idx].slots[func_id] = EmptySlot(EmptyPointerStrategy.PREV_REAL)
+            self.mark_dirty()
+            return
+
+        if func_id > 0:
+            self._ensure_startup_owned(obj_idx)
+
+        old_slot = self.objects[obj_idx].slots[func_id]
+        old_preorder = (
+            list(_walk_statements(old_slot.body))
+            if isinstance(old_slot, OwnedFunction)
+            else []
+        )
         keep_ids: set[NodeId] = set()
         for stmt in new_body:
             _collect_subtree_ids(stmt, keep_ids)
-        self._clear_owned_slot_refs(
-            obj_idx,
-            func_id,
-            clear_entry_links=becomes_empty,
-            keep_node_ids=keep_ids if not becomes_empty else None,
-        )
-        if becomes_empty:
-            self.objects[obj_idx].slots[func_id] = EmptySlot(EmptyPointerStrategy.PREV_REAL)
-        else:
-            self.objects[obj_idx].slots[func_id] = OwnedFunction(body=new_body)
+        removed_ids = {stmt.node_id for stmt in old_preorder if stmt.node_id not in keep_ids}
+
+        self.objects[obj_idx].slots[func_id] = OwnedFunction(body=new_body)
+
+        if removed_ids:
+            # Map each removed node to its next kept successor in old execution
+            # order, falling back to the replacement function's entry (or the
+            # first statement after this function) without cascading deletion
+            # onto kept descendants of removed conditionals.
+            fallback_entry: Statement | None = (
+                new_body[0] if new_body else self._first_statement_after(obj_idx, func_id)
+            )
+            next_survivor: dict[NodeId, Statement | None] = {}
+            pending: list[NodeId] = []
+            for stmt in old_preorder:
+                if stmt.node_id in removed_ids:
+                    pending.append(stmt.node_id)
+                else:
+                    for rem_id in pending:
+                        next_survivor[rem_id] = stmt
+                    pending.clear()
+            for rem_id in pending:
+                next_survivor[rem_id] = fallback_entry
+
+            for stmt in self.iter_statements():
+                if isinstance(stmt, (GotoNode, RawConditionalNode)) and isinstance(
+                    stmt.target, (NodeTarget, MidInstructionTarget)
+                ):
+                    tgt_nid = stmt.target.node_id
+                    if tgt_nid in removed_ids:
+                        survivor = next_survivor[tgt_nid]
+                        stmt.target = (
+                            NodeTarget(survivor.node_id)
+                            if survivor is not None
+                            else ScriptEndTarget()
+                        )
+
+            for other_obj in self.objects:
+                for other_f, other_slot in enumerate(other_obj.slots):
+                    if isinstance(other_slot, FunctionLink) and isinstance(
+                        other_slot.target, StatementEntryTarget
+                    ):
+                        tgt_nid = other_slot.target.node_id
+                        if tgt_nid in removed_ids:
+                            survivor = next_survivor[tgt_nid]
+                            if survivor is not None and survivor.node_id in keep_ids:
+                                other_slot.target = StatementEntryTarget(survivor.node_id)
+                            else:
+                                other_obj.slots[other_f] = EmptySlot(
+                                    EmptyPointerStrategy.STARTUP
+                                )
+
         self.mark_dirty()
 
     def set_function_link(
@@ -1257,7 +1352,12 @@ class EventScript:
         return len(self.strings) - 1
 
     def get_string_index(self) -> int | None:
-        """Return the last 0xB8 String Index value in Object 0, or None if absent."""
+        """Return the last 0xB8 String Index value in Object 0, or None if absent.
+
+        Note: All observed 0xB8 commands across vanilla/practice/PC scripts reside
+        in Object 0; event-engine behavior when placed in another object is
+        unverified and needs further analysis before broadening this lookup.
+        """
         if not self.objects:
             return None
         found: int | None = None

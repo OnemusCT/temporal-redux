@@ -12,32 +12,25 @@ from editorui.eventdiff import (
     CopyEligibility,
     DiffStatus,
     PC_ONLY_OPCODES,
-    _command_signature,
     compute_location_diff,
     compute_location_identical,
     copy_diff_lines,
     get_copy_eligibility,
 )
-from eventast import JumpRangeError
+from eventast import (
+    ConditionalNode,
+    EmptyPointerStrategy,
+    EmptySlot,
+    EventScript,
+    GotoNode,
+    JumpRangeError,
+    NodeTarget,
+    RawRelativeTarget,
+    ScriptObject,
+)
 from jetsoftime.eventcommand import EventCommand, Platform
+from jetsoftime.freespace import FreeSpaceError
 from tests.helpers import StubBackend, build_script_from_map as _build_script
-
-
-class TestCommandSignature:
-    def test_same_commands_same_signature(self):
-        cmd1 = EventCommand.script_speed(5)
-        cmd2 = EventCommand.script_speed(5)
-        assert _command_signature(cmd1) == _command_signature(cmd2)
-
-    def test_different_args_different_signature(self):
-        cmd1 = EventCommand.script_speed(5)
-        cmd2 = EventCommand.script_speed(10)
-        assert _command_signature(cmd1) != _command_signature(cmd2)
-
-    def test_different_opcodes_different_signature(self):
-        cmd1 = EventCommand.return_cmd()
-        cmd2 = EventCommand.break_cmd()
-        assert _command_signature(cmd1) != _command_signature(cmd2)
 
 
 class TestIdenticalScripts:
@@ -832,3 +825,106 @@ class TestDiffWindowIntegration:
         assert bytes(right.to_packet_bytes()) == snap
         assert right_backend.written_locations == []
         assert "Copy failed:" in win._status_bar.currentMessage()
+
+    def test_diff_window_copy_write_failure_catches_freespace_and_discards(self, qtbot):
+        """A FreeSpaceError or ValueError raised during write_script must be caught
+        and discard the uncommitted mutations on target_script."""
+        left = _build_script(1, {(0, 0): [EventCommand.script_speed(5), EventCommand.return_cmd()]})
+        right = _build_script(1, {(0, 0): [EventCommand.script_speed(1), EventCommand.return_cmd()]})
+
+        left_backend = StubBackend({0: left})
+        right_backend = StubBackend({0: right}, write_error=FreeSpaceError("ROM full"))
+
+        win = DiffWindow(open_callback=lambda: None)
+        qtbot.addWidget(win)
+        win.load_left(left_backend, Path("left.smc"))
+        win._right_backend = right_backend
+        win._right_path = Path("right.smc")
+        win._refresh_location_list()
+
+        mod_line = next(l for l in win._full_diff.functions[0].lines if l.status == DiffStatus.MODIFIED)
+        win._do_copy([mod_line], _Direction.LEFT_TO_RIGHT)
+
+        assert right_backend.discarded_locations == [0]
+        assert "Copy failed: ROM full" in win._status_bar.currentMessage()
+
+
+class TestAstDiffRegressionFixes:
+    def test_modified_goto_in_batch_does_not_compile_mid_transaction(self):
+        """A valid batch with LEFT_ONLY insert + MODIFIED Goto + trailing RIGHT_ONLY
+        deletes (net <= 254B) must not fail with a premature mid-transaction JumpRangeError."""
+        ret = EventCommand.return_cmd()
+        left = EventScript()
+        left.append_object([])
+        lf0 = left.get_owned_function(0, 0)
+        l_ret = left.make_statement(ret)
+        l_cond = ConditionalNode(left.allocate_node_id(), EventCommand.if_has_item(1, 0), [
+            left.make_statement(EventCommand.script_speed(9)),  # LEFT_ONLY (+2B)
+            left.make_statement(EventCommand.end_cmd()),        # EQUAL anchor (1B)
+            GotoNode(left.allocate_node_id(), NodeTarget(l_ret.node_id)),  # MODIFIED (was Pause 1B -> Goto 2B)
+            *[left.make_statement(EventCommand.script_speed(i % 50 + 10)) for i in range(124)],  # 248B EQUAL
+        ])
+        left.insert_statements(lf0, 0, [l_cond, l_ret])
+
+        right = EventScript()
+        right.append_object([])
+        rf0 = right.get_owned_function(0, 0)
+        r_cond = ConditionalNode(right.allocate_node_id(), EventCommand.if_has_item(1, 0), [
+            right.make_statement(EventCommand.end_cmd()),       # EQUAL anchor (1B)
+            right.make_statement(EventCommand.pause(1)),        # 1B -> replaced by 2B Goto
+            *[right.make_statement(EventCommand.script_speed(i % 50 + 10)) for i in range(124)],  # 248B EQUAL
+            right.make_statement(EventCommand.script_speed(99)),  # RIGHT_ONLY (-2B)
+            right.make_statement(EventCommand.script_speed(98)),  # RIGHT_ONLY (-2B)
+        ])
+        right.insert_statements(rf0, 0, [r_cond, right.make_statement(ret)])
+
+        diff = compute_location_diff(left, right, 0)
+        non_eq = [l for l in diff.functions[0].lines if l.status != DiffStatus.EQUAL]
+        copy_diff_lines(diff, non_eq, left, right, left_to_right=True)
+        assert compute_location_identical(left, right) is True
+
+    def test_modified_goto_with_unaligned_target_preserves_raw_relative_without_warning(self):
+        """A MODIFIED Goto whose source target is unaligned (LEFT_ONLY) must keep
+        RawRelativeTarget rather than resolving its source offset against target_script's addresses."""
+        import warnings
+
+        ret = EventCommand.return_cmd()
+        left = EventScript()
+        left.append_object([])
+        lf0 = left.get_owned_function(0, 0)
+        l_only_target = left.make_statement(EventCommand.script_speed(77))  # LEFT_ONLY (not in right)
+        l_goto = GotoNode(left.allocate_node_id(), NodeTarget(l_only_target.node_id))
+        # Left:  [Goto(0x20, 2B -> 0x23), Pause(0x22, 1B), Speed77(0x23, 2B), Return(0x25)]
+        left.insert_statements(lf0, 0, [l_goto, left.make_statement(EventCommand.pause(1)), l_only_target, left.make_statement(ret)])
+
+        right = EventScript()
+        right.append_object([])
+        rf0 = right.get_owned_function(0, 0)
+        # Right: [End(0x20, 1B), ChangeLocation(0x21..0x26, 5B), Pause(0x26, 1B), Return(0x27)]
+        # Note: 0x23 falls strictly inside ChangeLocation in right, and l_only_target is LEFT_ONLY!
+        r_cl = right.make_statement(EventCommand.change_location(1, 2, 3))
+        right.insert_statements(rf0, 0, [right.make_statement(EventCommand.end_cmd()), r_cl, right.make_statement(EventCommand.pause(1)), right.make_statement(ret)])
+
+        diff = compute_location_diff(left, right, 0)
+        mod_line = next(l for l in diff.functions[0].lines if l.status == DiffStatus.MODIFIED)
+        assert any(l.status == DiffStatus.LEFT_ONLY and l.left_node_id == l_only_target.node_id for l in diff.functions[0].lines)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            copy_diff_lines(diff, [mod_line], left, right, left_to_right=True)
+
+        assert caught == []
+        new_goto = right.get_owned_function(0, 0).body[0]
+        assert isinstance(new_goto, GotoNode)
+        assert isinstance(new_goto.target, RawRelativeTarget)
+
+    def test_compute_location_identical_agrees_with_diff_on_empty_object(self):
+        left = _build_script(1, {(0, 0): [EventCommand.return_cmd()]})
+        right = _build_script(1, {(0, 0): [EventCommand.return_cmd()]})
+        right.objects.append(
+            ScriptObject(
+                uid=right.allocate_object_id(),
+                slots=[EmptySlot(EmptyPointerStrategy.STARTUP) for _ in range(16)],
+            )
+        )
+        right.mark_dirty()
+        assert compute_location_identical(left, right) == compute_location_diff(left, right, 0).is_identical

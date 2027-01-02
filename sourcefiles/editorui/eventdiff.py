@@ -7,7 +7,7 @@ import difflib
 from enum import Enum, auto
 from typing import Optional
 
-from editorui.commanditem import _collect_func_strings, _get_function_name
+from editorui.commanditem import collect_func_strings, get_function_name
 import editorui.commandtotext as c2t
 from eventast import (
     CommandNode,
@@ -19,10 +19,12 @@ from eventast import (
     NodeTarget,
     OwnedFunction,
     RawConditionalNode,
+    RawRelativeTarget,
     ScriptEndTarget,
     ScriptLayout,
     Statement,
     StatementContainer,
+    is_goto_command,
     materialize_command,
 )
 from jetsoftime.eventcommand import (
@@ -122,11 +124,6 @@ def _freeze_args(args: Sequence) -> tuple:
     )
 
 
-def _command_signature(cmd: EventCommand) -> tuple:
-    """Create a hashable signature for a command (opcode + args)."""
-    return (cmd.command, _freeze_args(cmd.args))
-
-
 def _statement_signature(
     stmt: Statement,
     depth: int,
@@ -191,7 +188,7 @@ def _build_flat_entries(
     script: EventScript,
     layout: ScriptLayout,
 ) -> list[_FlatEntry]:
-    func_strings = _collect_func_strings(slot.body, script.strings)
+    func_strings = collect_func_strings(slot.body, script.strings)
     layout_box: list[ScriptLayout | None] = [layout]
     entries: list[_FlatEntry] = []
     for stmt, depth in _flatten_ast_statements(slot.body):
@@ -328,8 +325,10 @@ def compute_location_identical(
 
     Walks `OwnedFunction` ASTs directly with zero `command_to_text()` formatting
     and short-circuits on the first mismatch. Ignores computed `jump_bytes` on
-    `ConditionalNode`s (while preserving nesting depth) so it agrees exactly
-    with `compute_location_diff(...).is_identical`.
+    `ConditionalNode`s (while preserving nesting depth) and skips empty/unowned
+    slots so it agrees exactly with `compute_location_diff(...).is_identical`.
+    Note: like `compute_location_diff`, this compares owned function bodies rather
+    than pointer-table-only `FunctionLink` target differences.
     """
     if left_script.is_corrupt or right_script.is_corrupt:
         return (
@@ -337,25 +336,31 @@ def compute_location_identical(
             and left_script.raw_passthrough == right_script.raw_passthrough
         )
 
-    if len(left_script.objects) != len(right_script.objects):
-        return False
+    left_objs = left_script.objects
+    right_objs = right_script.objects
+    max_objects = max(len(left_objs), len(right_objs))
 
     left_layout_box: list[ScriptLayout | None] = [None]
     right_layout_box: list[ScriptLayout | None] = [None]
 
-    for left_obj, right_obj in zip(left_script.objects, right_script.objects):
-        for func_id in range(FUNCTIONS_PER_OBJECT):
-            left_slot = left_obj.slots[func_id]
-            right_slot = right_obj.slots[func_id]
-            left_owned = isinstance(left_slot, OwnedFunction)
-            right_owned = isinstance(right_slot, OwnedFunction)
-            if left_owned != right_owned:
-                return False
-            if not left_owned:
-                continue
+    for obj_idx in range(max_objects):
+        left_obj = left_objs[obj_idx] if obj_idx < len(left_objs) else None
+        right_obj = right_objs[obj_idx] if obj_idx < len(right_objs) else None
 
-            left_flat = _flatten_ast_statements(left_slot.body)
-            right_flat = _flatten_ast_statements(right_slot.body)
+        for func_id in range(FUNCTIONS_PER_OBJECT):
+            left_slot = left_obj.slots[func_id] if left_obj is not None else None
+            right_slot = right_obj.slots[func_id] if right_obj is not None else None
+
+            left_flat = (
+                _flatten_ast_statements(left_slot.body)
+                if isinstance(left_slot, OwnedFunction)
+                else []
+            )
+            right_flat = (
+                _flatten_ast_statements(right_slot.body)
+                if isinstance(right_slot, OwnedFunction)
+                else []
+            )
             if len(left_flat) != len(right_flat):
                 return False
             for (l_stmt, l_depth), (r_stmt, r_depth) in zip(left_flat, right_flat):
@@ -423,7 +428,7 @@ def compute_location_diff(
             functions.append(FunctionDiff(
                 object_index=obj_idx,
                 function_index=func_id,
-                function_name=_get_function_name(func_id),
+                function_name=get_function_name(func_id),
                 lines=diff_lines,
             ))
 
@@ -435,6 +440,33 @@ def compute_location_diff(
     )
 
 
+def _find_node_with_depth(
+    script: EventScript,
+    node_id: NodeId,
+) -> tuple[StatementContainer, int, Statement, int]:
+    """Locate `(parent_container, index_in_body, statement, live_depth)` for `node_id`."""
+    def _search(
+        container: StatementContainer,
+        depth: int,
+    ) -> tuple[StatementContainer, int, Statement, int] | None:
+        for idx, stmt in enumerate(container.body):
+            if stmt.node_id == node_id:
+                return (container, idx, stmt, depth)
+            if isinstance(stmt, ConditionalNode):
+                found = _search(stmt, depth + 1)
+                if found is not None:
+                    return found
+        return None
+
+    for obj in script.objects:
+        for slot in obj.slots:
+            if isinstance(slot, OwnedFunction):
+                found = _search(slot, 0)
+                if found is not None:
+                    return found
+    raise KeyError(f"NodeId {node_id} not found")
+
+
 def _find_insertion_slot(
     func_diff: FunctionDiff,
     line_index: int,
@@ -442,14 +474,14 @@ def _find_insertion_slot(
     target_script: EventScript,
     *,
     left_to_right: bool,
-    inserted_nodes: dict[int, tuple[NodeId, int]],
-) -> tuple[StatementContainer, int, int]:
-    """Resolve `(dest_container, dest_index, actual_depth)` for inserting a
-    one-sided command into `target_script`.
+    inserted_nodes: dict[int, NodeId],
+) -> tuple[StatementContainer, int]:
+    """Resolve `(dest_container, dest_index)` for inserting a one-sided command
+    into `target_script`.
 
     Walks backwards through `func_diff.lines` to find the nearest preceding
     surviving node in `target_script` (either pre-existing or inserted earlier
-    in this batch) and uses relative nesting depth to place the new statement
+    in this batch) and uses its live nesting depth to place the new statement
     inside a preceding `ConditionalNode`, as a sibling, or outside enclosing
     conditionals.
     """
@@ -466,22 +498,21 @@ def _find_insertion_slot(
 
     for prev_idx_in_diff in range(line_index - 1, -1, -1):
         prev_dl = func_diff.lines[prev_idx_in_diff]
-        prev_info = inserted_nodes.get(id(prev_dl))
-        if prev_info is not None:
-            prev_nid, prev_depth = prev_info
-        else:
+        prev_nid = inserted_nodes.get(id(prev_dl))
+        if prev_nid is None:
             prev_nid = prev_dl.right_node_id if left_to_right else prev_dl.left_node_id
-            prev_depth = prev_dl.right_depth if left_to_right else prev_dl.left_depth
         if prev_nid is None:
             continue
         try:
-            prev_container, idx_in_container, prev_node = target_script.find_node(prev_nid)
+            prev_container, idx_in_container, prev_node, prev_depth = _find_node_with_depth(
+                target_script, prev_nid
+            )
         except KeyError:
             # Preceding node was deleted earlier in this batch; keep walking back.
             continue
 
         if isinstance(prev_node, ConditionalNode) and src_depth > prev_depth:
-            return (prev_node, 0, prev_depth + 1)
+            return (prev_node, 0)
 
         if src_depth < prev_depth:
             cur_container: StatementContainer = prev_container
@@ -490,11 +521,11 @@ def _find_insertion_slot(
             while cur_depth > src_depth and isinstance(cur_container, ConditionalNode):
                 cur_container, cur_idx, _ = target_script.find_node(cur_container.node_id)
                 cur_depth -= 1
-            return (cur_container, cur_idx + 1, cur_depth)
+            return (cur_container, cur_idx + 1)
 
-        return (prev_container, idx_in_container + 1, prev_depth)
+        return (prev_container, idx_in_container + 1)
 
-    return (slot, 0, 0)
+    return (slot, 0)
 
 
 def copy_diff_lines(
@@ -540,7 +571,7 @@ def copy_diff_lines(
         return
 
     with target_script.transaction():
-        inserted_nodes: dict[int, tuple[NodeId, int]] = {}
+        inserted_nodes: dict[int, NodeId] = {}
         copied_gotos: list[tuple[NodeId, NodeId]] = []
 
         for _, l_pos, fd, dl in ordered_entries:
@@ -565,14 +596,25 @@ def copy_diff_lines(
             if dl.status == DiffStatus.MODIFIED:
                 if tgt_nid is None or src_cmd is None:
                     continue
-                replaced = target_script.replace_statement(tgt_nid, src_cmd)
+                # Pass an explicit RawRelativeTarget for Gotos so replace_statement
+                # neither triggers a premature mid-transaction compile nor resolves
+                # source-script offsets against target-script addresses; aligned
+                # targets are upgraded symbolically in the post-loop pass below.
+                explicit_target = (
+                    RawRelativeTarget(src_cmd.command, src_cmd.args[-1])
+                    if is_goto_command(src_cmd)
+                    else None
+                )
+                replaced = target_script.replace_statement(
+                    tgt_nid, src_cmd, target=explicit_target
+                )
                 if isinstance(replaced, GotoNode) and src_nid is not None:
                     copied_gotos.append((replaced.node_id, src_nid))
 
             elif is_insert:
                 if src_cmd is None:
                     continue
-                dest_container, dest_index, actual_depth = _find_insertion_slot(
+                dest_container, dest_index = _find_insertion_slot(
                     fd,
                     l_pos,
                     src_depth,
@@ -581,7 +623,7 @@ def copy_diff_lines(
                     inserted_nodes=inserted_nodes,
                 )
                 inserted = target_script.insert_command(dest_container, dest_index, src_cmd)
-                inserted_nodes[id(dl)] = (inserted.node_id, actual_depth)
+                inserted_nodes[id(dl)] = inserted.node_id
                 if src_nid is not None:
                     src_to_tgt_nid[src_nid] = inserted.node_id
                     if isinstance(inserted, GotoNode):

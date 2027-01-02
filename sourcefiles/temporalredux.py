@@ -32,7 +32,7 @@ from editorui.commandgroups import event_command_groupings, EventCommandType, Ev
 import editorui.commandmenus as cm
 from editorui.commanditemmodel import CommandModel
 from editorui.commandtreeview import CommandTreeView
-from editorui.commanditem import CommandItem
+from editorui.commanditem import CommandItem, get_function_name
 from editorui.menus.BaseCommandMenu import BaseCommandMenu
 from editorui.menus.UnassignedMenu import UnassignedMenu
 from editorui.activitylog import ActivityLog
@@ -44,7 +44,6 @@ class _LinkTargetDialog(QDialog):
 
     def __init__(self, script, source_obj_id: int, source_func_id: int, parent=None):
         super().__init__(parent)
-        from editorui.commanditem import _get_function_name
         self.setWindowTitle("Select Link Target")
         self.setMinimumWidth(300)
 
@@ -60,7 +59,7 @@ class _LinkTargetDialog(QDialog):
                     continue
                 if not isinstance(slot, OwnedFunction):
                     continue
-                label = f"Obj {obj_id:02X} {_get_function_name(func_id)}"
+                label = f"Obj {obj_id:02X} {get_function_name(func_id)}"
                 self._list.addItem(label)
                 self._targets.append((obj_id, func_id))
 
@@ -345,7 +344,7 @@ class EventViewer(QMainWindow):
         if self.state.backend.is_read_only:
             print("Save not supported for this file type.")
             return
-        if self.state.backend.platform == 'pc':
+        if self.state.backend.platform == Platform.PC:
             dest = QFileDialog.getExistingDirectory(self, "Save As (choose destination directory)")
         else:
             dest, _ = QFileDialog.getSaveFileName(
@@ -417,17 +416,20 @@ class EventViewer(QMainWindow):
             return
             
         target_item = current_index.internalPointer()
-        self._log.log_paste(
-            self.location_selector.currentData(),
-            target_item.address if target_item.address is not None else 0,
-            CommandModel._item_context(target_item),
-            [ActivityLog._cmd_dict(item.command) for item, _ in self._clipboard_data],
-        )
+        target_addr = target_item.address if target_item.address is not None else 0
+        target_ctx = CommandModel.item_context(target_item)
         try:
-            self.model.paste_items(self._clipboard_data, current_index)
+            pasted = self.model.paste_items(self._clipboard_data, current_index)
         except Exception as e:
             QMessageBox.warning(self, "Paste Failed", str(e))
             return
+        if pasted:
+            self._log.log_paste(
+                self.location_selector.currentData(),
+                target_addr,
+                target_ctx,
+                [ActivityLog._cmd_dict(item.command) for item, _ in self._clipboard_data],
+            )
 
     def setup_ui(self):
         """Initialize the UI components"""
@@ -446,6 +448,7 @@ class EventViewer(QMainWindow):
         self.tree.addAction(self._copy_action)
         self.tree.addAction(self._paste_action)
         self.create_command_editor()
+        self.model.editError.connect(self.command_label.setText)
         
         # Layout setup
         self.main_layout.addWidget(self.location_selector, 0, 0, 1, 2)
@@ -820,10 +823,9 @@ class EventViewer(QMainWindow):
         if not item.command:
             # Disable command-only actions for non-command nodes; allow Delete
             # only on Object nodes (top-level children of root).
-            is_object_node = (item.parent is not None and item.parent == self.model._root_item)
+            is_object_node = self.model.is_object_item(item)
             is_function_node = (
-                item.parent is not None
-                and item.parent.parent is not None
+                self.model.is_function_item(item)
                 and item.func_id is not None
                 and not item.is_link
             )
@@ -938,14 +940,12 @@ class EventViewer(QMainWindow):
         if not index.isValid():
             return
         item = index.internalPointer()
-        is_object_node = (item.parent is not None and
-                          item.parent == self.model._root_item)
-        is_function_node = (item.parent is not None and
-                            item.parent.parent == self.model._root_item)
+        is_object_node = self.model.is_object_item(item)
+        is_function_node = self.model.is_function_item(item)
         menu = QMenu(self)
 
         if is_object_node:
-            obj_id = self.model._root_item.children.index(item)
+            obj_id = self.model.object_index_for_item(item)
             loc_id = self.location_selector.currentData()
             script = self.state.backend.get_script(loc_id)
             has_empty_arb = any(
@@ -959,12 +959,12 @@ class EventViewer(QMainWindow):
 
         if is_function_node:
             object_item = item.parent
-            obj_id = self.model._root_item.children.index(object_item)
+            obj_id = self.model.object_index_for_item(object_item)
             func_id = item.func_id
             loc_id = self.location_selector.currentData()
             script = self.state.backend.get_script(loc_id)
             slot = script.get_slot(obj_id, func_id) if func_id is not None else None
-            if func_id is not None and func_id >= 3:
+            if func_id is not None and func_id >= 3 and not item.is_link:
                 act = menu.addAction("Remove Function")
                 act.triggered.connect(
                     lambda checked, oid=obj_id, fid=func_id: self.on_remove_function_pressed(oid, fid)
@@ -992,15 +992,18 @@ class EventViewer(QMainWindow):
 
     def on_add_function_pressed(self, obj_id: int) -> None:
         try:
-            self.model.append_function(obj_id)
-        except IndexError as e:
+            new_func_id = self.model.append_function(obj_id)
+        except (IndexError, CompileError) as e:
             self.command_label.setText(str(e))
             return
         self.tree.expandAll()
         obj_index = self.model.index(obj_id, 0, QModelIndex())
         obj_item = obj_index.internalPointer()
         if obj_item and obj_item.children:
-            new_func_row = len(obj_item.children) - 1
+            new_func_row = next(
+                (r for r, child in enumerate(obj_item.children) if child.func_id == new_func_id),
+                len(obj_item.children) - 1,
+            )
             self.tree.setCurrentIndex(self.model.index(new_func_row, 0, obj_index))
 
     def on_remove_function_pressed(self, obj_id: int, func_id: int) -> None:

@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 
 from editorui.inventoryeditor import InventoryEditorWidget
 from editorui.unsavedchanges import UnsavedChangesChoice, prompt_unsaved_changes
+from eventast import CommandNode
 from practice.memorylocationdefs import MEMORY_FIELD_DEFS
 from practice.fields import (
     FieldKind, ResolvedField, apply_field_value, merge_consecutive_raw_fields,
@@ -23,7 +24,8 @@ from practice.fields import (
 )
 from practice.memorymap import build_address_index
 from practice.scanner import (
-    PracticeSaveState, SaveStateKey, scan_backend_for_save_states,
+    PracticeSaveState, SaveStateKey, find_practice_save_states,
+    scan_backend_for_save_states,
 )
 
 if TYPE_CHECKING:
@@ -211,10 +213,51 @@ class PracticeSaveStateWindow(QMainWindow):
             return
         self._show_location(current.data(_LOCATION_ITEM_ROLE))
 
+    def _refresh_save_state(self, key: SaveStateKey) -> Optional[PracticeSaveState]:
+        """Re-bind `self._save_states[key]` against the backend's current live
+        EventScript so edits, transaction rollbacks, or reloads in a sibling
+        EventViewer never leave this window displaying detached CommandNodes."""
+        cached = self._save_states.get(key)
+        if cached is None or self._backend is None:
+            return cached
+
+        location_id, guard_value = key
+        try:
+            event = self._backend.get_script(location_id)
+        except KeyError:
+            return cached
+
+        if any(seg.guard_node is not None for seg in cached.segments):
+            fresh_states = find_practice_save_states(event, location_id, cached.location_name)
+            fresh = next((s for s in fresh_states if s.guard_value == guard_value), None)
+            if fresh is None:
+                return None
+            self._save_states[key] = fresh
+            return fresh
+
+        # Synthetic / unguarded save state (e.g. unit tests): re-resolve live nodes by NodeId.
+        for segment in cached.segments:
+            rebound: list[CommandNode] = []
+            for mc_node in segment.mem_copies:
+                try:
+                    live_node = event.get_node(mc_node.node_id)
+                except KeyError:
+                    live_node = mc_node
+                if isinstance(live_node, CommandNode):
+                    rebound.append(live_node)
+            segment.mem_copies = rebound
+        return cached
+
     def _show_location(self, key: SaveStateKey) -> None:
         self._current_key = key
         location_id, guard_value = key
-        save_state = self._save_states[key]
+        save_state = self._refresh_save_state(key)
+        if save_state is None:
+            self._clear_field_panel()
+            self._status_label.setText(
+                f"Save state [0x{location_id:03X}] slot {guard_value} is no longer present; click Rescan."
+            )
+            return
 
         self._location_title_label.setText(
             f"{save_state.location_name}  [0x{location_id:03X}]{self._slot_label(key)}"
@@ -388,23 +431,30 @@ class PracticeSaveStateWindow(QMainWindow):
             for resolved_field, new_bytes in changes
         ]
 
-        for resolved_field, new_bytes in changes:
-            apply_field_value(event, resolved_field, new_bytes)
+        with event.transaction():
+            for resolved_field, new_bytes in changes:
+                apply_field_value(event, resolved_field, new_bytes)
 
-        # These should never be edited, but just in case revert them to
-        # their original values
-        for disabled_field in self._current_disabled_fields:
-            apply_field_value(event, disabled_field, disabled_field.current_bytes)
+            # These should never be edited, but just in case revert them to
+            # their original values
+            for disabled_field in self._current_disabled_fields:
+                apply_field_value(event, disabled_field, disabled_field.current_bytes)
 
         if changes:
-            self._backend.write_script(location_id)
-            self._backend.save_to_file(self._file_path)
+            try:
+                self._backend.write_script(location_id)
+                self._backend.save_to_file(self._file_path)
+            except Exception as e:
+                self._backend.discard_script_changes(location_id)
+                QMessageBox.warning(self, "Save Failed", str(e))
+                self._show_location(self._current_key)
+                self._status_label.setText(f"Save failed: {e}")
+                return
             self._activity_log.log_save_state_edit(location_id, change_log_entries)
             self._activity_log.log_file_save(str(self._file_path))
 
-        # Refresh so the next Save diffs against the values just written.
-        # Save-state segments hold direct references to live AST CommandNodes,
-        # so no separate rescan/refresh step is needed.
+        # Refresh from the live EventScript so the next Save diffs against the
+        # values just written.
         self._show_location(self._current_key)
 
         if changes:

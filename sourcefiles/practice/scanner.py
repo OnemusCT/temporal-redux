@@ -35,7 +35,7 @@ from eventast import (
     Statement,
 )
 from gamebackend import GameBackend
-from jetsoftime.eventcommand import EventCommand, Operation
+from jetsoftime.eventcommand import EventCommand, Operation, Platform
 
 PRACTICE_FLAG_ADDRESS = 0x7F0021
 MEM_COPY_COMMAND = 0x4E
@@ -124,13 +124,21 @@ def _practice_guard_value(condition: EventCommand) -> Optional[int]:
 
 
 def _collect_mem_copies(stmts: list[Statement]) -> list[CommandNode]:
-    """Collect every Mem Copy CommandNode inside `stmts` in execution order."""
+    """Collect every Mem Copy CommandNode inside `stmts` in execution order,
+    raising `MalformedPracticeGuardError` if any nested misaligned practice
+    guard is encountered."""
     found: list[CommandNode] = []
     for stmt in stmts:
         if isinstance(stmt, CommandNode) and stmt.command.command == MEM_COPY_COMMAND:
             found.append(stmt)
         elif isinstance(stmt, ConditionalNode):
             found.extend(_collect_mem_copies(stmt.body))
+        elif isinstance(stmt, RawConditionalNode):
+            guard_value = _practice_guard_value(stmt.condition)
+            if guard_value is not None:
+                raise MalformedPracticeGuardError(
+                    f"Misaligned practice guard (value={guard_value}) at node {stmt.node_id}"
+                )
     return found
 
 
@@ -138,7 +146,7 @@ def find_practice_segments(script: EventScript) -> list[PracticeSegment]:
     """Every practice-flag-guarded, Mem-Copy-bearing block anywhere in
     `script`, in execution order, each tagged with the guard value that
     selects it."""
-    if script.num_objects == 0 or script.is_corrupt:
+    if script.num_objects == 0 or script.is_corrupt or script.platform != Platform.SNES:
         return []
 
     segments: list[PracticeSegment] = []

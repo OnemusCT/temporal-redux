@@ -169,7 +169,7 @@ def _lift_statements(
                 i = target_idx
                 continue
 
-            # Misaligned / escaping / overlapping conditional (e.g. Practice Loc 0x013).
+            # Misaligned / escaping / overlapping conditional in hand-hacked scripts.
             resolved = _resolve_jump_target(
                 target, cmd.command, jarg, data_len, offset_to_node, span_starts, span_entries
             )
@@ -366,9 +366,9 @@ def attach_snes_strings(script: EventScript, rom: BytesLike) -> None:
 
     for stmt in script.iter_statements():
         if isinstance(stmt, CommandNode):
-            if stmt.command.command == 0xB8:
+            if stmt.command.command == 0xB8 and stmt.command.args:
                 str_pos = stmt.command.args[0]
-            elif stmt.command.command in STR_OPCODES:
+            elif stmt.command.command in STR_OPCODES and stmt.command.args:
                 str_indices.add(stmt.command.args[0])
                 str_nodes.append(stmt)
 
@@ -404,8 +404,14 @@ def parse_flux_file(flux_path: Path | str) -> EventScript:
     flux = Path(flux_path).read_bytes()
 
     script_start = 0x17
+    if len(flux) < script_start:
+        raise ValueError(f"Truncated .flux file (length {len(flux)} < header size {script_start})")
     script_len = get_value_from_bytes(flux[0x13:0x15])
     script_end = script_start + script_len
+    if script_end >= len(flux):
+        raise ValueError(
+            f"Truncated .flux file (script end 0x{script_end:X} >= file length 0x{len(flux):X})"
+        )
 
     script = parse_event_script(flux[script_start:script_end], Platform.SNES)
 
@@ -416,6 +422,8 @@ def parse_flux_file(flux_path: Path | str) -> EventScript:
 
     pos = script_end + 4
     while pos < len(flux):
+        if pos + 1 >= len(flux):
+            raise ValueError(f"Truncated string header at offset 0x{pos:X} in .flux file")
         string_ind = flux[pos]
         string_len = flux[pos + 1]
         pos += 2
@@ -423,6 +431,12 @@ def parse_flux_file(flux_path: Path | str) -> EventScript:
         if pos < len(flux) and flux[pos] < 12:
             string_len += 0x80 * (flux[pos] - 1)
             pos += 1
+
+        if pos + string_len > len(flux):
+            raise ValueError(
+                f"Truncated string payload at offset 0x{pos:X} "
+                f"(expected {string_len} bytes, only {len(flux) - pos} available)"
+            )
 
         if not (0 <= string_ind < num_strings):
             raise ValueError(

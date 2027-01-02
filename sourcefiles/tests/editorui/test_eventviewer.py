@@ -529,3 +529,60 @@ class TestSearchShortcutsSaveAndStrings:
         win, _, _ = make_viewer(qtbot, {0x001: ev, 0x10F: ev})
         labels = [win.location_selector.itemText(i) for i in range(win.location_selector.count())]
         assert labels == ["Loc 1 (0x001)", "Loc 271 (0x10F)"]
+
+    def test_add_function_selects_filled_gap_and_context_menu_hides_remove_on_linked_arb(self, qtbot, monkeypatch):
+        from PyQt6.QtWidgets import QMenu
+
+        ret = EventCommand.return_cmd()
+        ev = build_script([
+            {0: [ret], 4: [EventCommand.pause(1), ret]},
+            {0: [ret]},
+        ])
+        # Slot 3 is empty, slot 4 is Function 01; adding a function fills slot 3 (Function 00)
+        win, _, _ = make_viewer(qtbot, ev)
+        win.on_add_function_pressed(0)
+        cur = win.tree.currentIndex().internalPointer()
+        assert cur.func_id == 3
+
+        # Link slot 5 (Function 02) -> Obj 1 Startup, and inspect context menu actions on it
+        win.model.convert_to_link(0, 5, 1, 0)
+        obj0 = win.model.index(0, 0, QModelIndex())
+        linked_arb_idx = next(
+            win.model.index(r, 0, obj0)
+            for r in range(win.model.rowCount(obj0))
+            if win.model.index(r, 0, obj0).internalPointer().func_id == 5
+        )
+        assert linked_arb_idx.internalPointer().is_link
+
+        captured_actions: list[str] = []
+        monkeypatch.setattr(
+            QMenu,
+            "exec",
+            lambda self_menu, *_a, **_k: captured_actions.extend(a.text() for a in self_menu.actions()),
+        )
+        win.tree.expandAll()
+        rect = win.tree.visualRect(linked_arb_idx)
+        win._on_tree_context_menu(rect.center())
+        assert "Remove Function" not in captured_actions
+        assert "Initialize Function" in captured_actions
+        assert "Break Link" in captured_actions
+
+    def test_paste_onto_invalid_target_does_not_log_paste_and_drop_error_updates_label(self, qtbot):
+        ret = EventCommand.return_cmd()
+        ev = build_script([{0: [ret], 1: [EventCommand.pause(1), ret]}])
+        win, _, log = make_viewer(qtbot, ev)
+        obj0 = win.model.index(0, 0, QModelIndex())
+        f0 = win.model.index(0, 0, obj0)
+        f1 = win.model.index(1, 0, obj0)
+
+        win.tree.setCurrentIndex(win.model.index(0, 0, f0))
+        win.on_copy()
+        # Paste onto Object 0 node (invalid target -> no-op) must not log command_paste
+        win.tree.setCurrentIndex(obj0)
+        win.on_paste()
+        assert not any(name == "log_paste" for name, _ in log.events)
+
+        # Dragging sole Return out of Startup into Activate emits editError -> command_label
+        mime = win.model.mimeData([win.model.index(0, 0, f0)])
+        assert win.model.dropMimeData(mime, Qt.DropAction.MoveAction, -1, 0, f1) is False
+        assert "empty" in win.command_label.text().lower()

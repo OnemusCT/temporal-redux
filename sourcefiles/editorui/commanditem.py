@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import weakref
+
 import editorui.commandtotext as c2t
 from eventast import (
     CommandNode,
@@ -9,6 +11,7 @@ from eventast import (
     NodeId,
     ObjectId,
     OwnedFunction,
+    STR_OPCODES,
     ScriptLayout,
     ScriptObject,
     Statement,
@@ -44,6 +47,7 @@ class CommandItem:
         self.obj_uid = obj_uid
         self.func_id = func_id
         self.node_id = node_id
+        self._source_script_ref: weakref.ref[EventScript] | None = None
 
     def add_child(self, child: CommandItem) -> None:
         child.parent = self
@@ -67,7 +71,7 @@ class CommandItem:
         return 0
 
 
-def _collect_func_strings(
+def collect_func_strings(
     stmts: list[Statement],
     script_strings: list[bytearray],
 ) -> dict[int, bytearray]:
@@ -76,9 +80,9 @@ def _collect_func_strings(
     def _walk(nodes: list[Statement]) -> None:
         for stmt in nodes:
             if isinstance(stmt, CommandNode):
-                if stmt.command.command in EventCommand.str_commands and stmt.command.args:
+                if stmt.command.command in STR_OPCODES and stmt.command.args:
                     idx = stmt.command.args[0]
-                    if idx < len(script_strings):
+                    if 0 <= idx < len(script_strings):
                         func_strings[idx] = bytearray(script_strings[idx])
             elif isinstance(stmt, ConditionalNode):
                 _walk(stmt.body)
@@ -127,7 +131,7 @@ def process_script(script: EventScript) -> list[CommandItem]:
         )
 
         for func_id, slot in enumerate(obj.slots):
-            func_name = _get_function_name(func_id)
+            func_name = get_function_name(func_id)
             if not isinstance(slot, OwnedFunction):
                 target = script.resolve_slot_target(obj_idx, func_id)
                 # Hide unresolvable arbitrary slots to reduce noise
@@ -137,7 +141,7 @@ def process_script(script: EventScript) -> list[CommandItem]:
                     tgt_obj, tgt_func = target
                     display_name = (
                         f"{func_name} \u2192 Link to "
-                        f"Obj {tgt_obj:02X} {_get_function_name(tgt_func)}"
+                        f"Obj {tgt_obj:02X} {get_function_name(tgt_func)}"
                     )
                 else:
                     display_name = f"{func_name} \u2192 Link (unresolved)"
@@ -158,7 +162,7 @@ def process_script(script: EventScript) -> list[CommandItem]:
                 obj_uid=obj.uid,
                 func_id=func_id,
             )
-            func_strings = _collect_func_strings(slot.body, script.strings)
+            func_strings = collect_func_strings(slot.body, script.strings)
             children = _build_ast_command_items(slot.body, layout, func_strings)
 
             if func_id == 0:
@@ -177,7 +181,7 @@ def process_script(script: EventScript) -> list[CommandItem]:
     return result
 
 
-def _get_function_name(num: int) -> str:
+def get_function_name(num: int) -> str:
     """Get the function name based on its number."""
     if num == 0:
         return "Startup / Idle"

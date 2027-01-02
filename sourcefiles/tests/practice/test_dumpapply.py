@@ -102,3 +102,25 @@ def test_dump_byte_count_counts_every_chunk_regardless_of_overlap():
     result = apply_location_dump(script, save_state, dump)
 
     assert result.dump_byte_count == 12
+
+
+def test_apply_location_dump_resolves_live_node_after_transaction_rollback():
+    """A rolled-back transaction replaces AST objects while keeping NodeIds.
+    apply_location_dump must resolve and patch the live CommandNode rather
+    than mutating a detached snapshot node."""
+    script, mc_node = build_mem_copy_script(0x7E2603, [0x64, 0x00])
+    save_state = make_save_state(mc_node, location_id=0x001)
+
+    try:
+        with script.transaction():
+            raise RuntimeError("abort")
+    except RuntimeError:
+        pass
+
+    dump = _make_dump([MemoryDumpChunk(0x7E2603, bytes([0xAA, 0xBB]))])
+    result = apply_location_dump(script, save_state, dump)
+
+    assert result.changed
+    live_node = script.get_owned_function(0, 0).body[0]
+    assert bytes(live_node.command.args[3]) == bytes([0xAA, 0xBB])
+    assert b"\xAA\xBB" in bytes(script.to_packet_bytes())

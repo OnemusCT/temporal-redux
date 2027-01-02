@@ -1,8 +1,7 @@
 from pathlib import Path
 
-from eventast import EventScript
+from eventast import ConditionalNode, EventScript
 from jetsoftime.eventcommand import EventCommand, Operation
-from jetsoftime.eventfunction import EventFunction
 
 from practice.apply_dumps import (
     apply_all,
@@ -12,7 +11,7 @@ from practice.apply_dumps import (
 )
 from practice.dumpimport import LocationDump, MemoryDumpChunk
 from practice.scanner import PRACTICE_FLAG_ADDRESS, find_practice_save_states
-from tests.helpers import StubBackend, build_script
+from tests.helpers import StubBackend
 
 _STAT_ADDRESS = 0x7E2603
 
@@ -32,12 +31,20 @@ def _guard(value: int) -> EventCommand:
 def _build_event(blocks: list[tuple[int, list[int]]]) -> EventScript:
     """A one-object EventScript whose Startup holds one practice-flag-guarded
     Mem Copy per (guard_value, bytes) entry."""
-    startup = EventFunction()
-    for guard_value, data_bytes in blocks:
-        body = EventFunction().add(EventCommand.mem_copy(_STAT_ADDRESS, bytearray(data_bytes)))
-        startup.add_if(_guard(guard_value), body)
-    startup.add(EventCommand.return_cmd())
-    return build_script(startup)
+    script = EventScript()
+    script.append_object([])
+    f0 = script.get_owned_function(0, 0)
+    stmts = [
+        ConditionalNode(
+            script.allocate_node_id(),
+            _guard(guard_value),
+            [script.make_statement(EventCommand.mem_copy(_STAT_ADDRESS, bytearray(data_bytes)))],
+        )
+        for guard_value, data_bytes in blocks
+    ]
+    stmts.append(script.make_statement(EventCommand.return_cmd()))
+    script.insert_statements(f0, 0, stmts)
+    return script
 
 
 def test_group_dumps_by_location_puts_the_base_file_first():

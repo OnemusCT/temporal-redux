@@ -28,6 +28,7 @@ from editorui.eventdiff import (
     LocationDiff,
 )
 from eventast import CompileError
+from jetsoftime.freespace import FreeSpaceError
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -458,8 +459,15 @@ class DiffWindow(QMainWindow):
                 target_script,
                 left_to_right=left_to_right,
             )
-            target_backend.write_script(loc_id)
         except (CompileError, ValueError) as e:
+            self._status_bar.showMessage(f"Copy failed: {e}")
+            return
+
+        try:
+            target_backend.write_script(loc_id)
+        except (CompileError, ValueError, FreeSpaceError) as e:
+            target_backend.discard_script_changes(loc_id)
+            self._compute_and_display(loc_id)
             self._status_bar.showMessage(f"Copy failed: {e}")
             return
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from eventast import EventScript
+from eventast import CommandNode, EventScript
 
 from practice.dumpimport import LocationDump
 from practice.scanner import (
@@ -58,9 +58,13 @@ def apply_location_dump(
     )
 
     for command_node in save_state.mem_copies_in_order:
-        base_address = mem_copy_destination(command_node.command)
-        data = mem_copy_data(command_node.command)
+        live_node = script.get_node(command_node.node_id)
+        if not isinstance(live_node, CommandNode):
+            raise ValueError(f"Node {command_node.node_id} is not a Mem Copy CommandNode")
+        base_address = mem_copy_destination(live_node.command)
+        data = bytearray(mem_copy_data(live_node.command))
         result.mem_copy_byte_count += len(data)
+        node_changed = False
 
         for blob_offset in range(len(data)):
             address = base_address + blob_offset
@@ -77,9 +81,10 @@ def apply_location_dump(
             if data[blob_offset] != new_byte:
                 data[blob_offset] = new_byte
                 result.changed_byte_count += 1
+                node_changed = True
 
-    if result.changed:
-        script.mark_dirty()
+        if node_changed:
+            script.patch_mem_copy_bytes(live_node.node_id, 0, data)
 
     return result
 

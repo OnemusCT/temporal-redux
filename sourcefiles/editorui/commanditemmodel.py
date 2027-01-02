@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import weakref
 
-from PyQt6.QtCore import QAbstractItemModel, QMimeData, QModelIndex, Qt
+from PyQt6.QtCore import QAbstractItemModel, QMimeData, QModelIndex, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont
 
 from editorui.activitylog import ActivityLog
-from editorui.commanditem import CommandItem, _get_function_name, process_script
+from editorui.commanditem import CommandItem, get_function_name, process_script
 from eventast import (
+    CompileError,
     ConditionalNode,
     EventScript,
     GotoNode,
@@ -106,6 +107,8 @@ def _command_item_to_statement(script: EventScript, item: CommandItem) -> Statem
 
 
 class CommandModel(QAbstractItemModel):
+    editError = pyqtSignal(str)
+
     def __init__(
         self,
         root_item: CommandItem,
@@ -118,6 +121,7 @@ class CommandModel(QAbstractItemModel):
         self._backend = backend
         self._location_id = location_id
         self._log: ActivityLog | None = None
+        self._drag_items: list[tuple[CommandItem, QModelIndex]] = []
 
     def set_backend(self, backend: GameBackend) -> None:
         self._backend = backend
@@ -129,8 +133,20 @@ class CommandModel(QAbstractItemModel):
         """Incrementally reconcile the tree with the current backend EventScript."""
         self._sync_all_from_backend()
 
+    def is_object_item(self, item: CommandItem) -> bool:
+        """Return True if `item` is a top-level Object node in the tree."""
+        return item.parent is self._root_item
+
+    def is_function_item(self, item: CommandItem) -> bool:
+        """Return True if `item` is a Function slot node under an Object node."""
+        return item.parent is not None and item.parent.parent is self._root_item
+
+    def object_index_for_item(self, item: CommandItem) -> int:
+        """Return the 0-based object index for a top-level Object node."""
+        return self._root_item.children.index(item)
+
     @staticmethod
-    def _item_context(item: CommandItem) -> str:
+    def item_context(item: CommandItem) -> str:
         parts = []
         node = item.parent
         while node is not None and node.parent is not None:
@@ -368,7 +384,7 @@ class CommandModel(QAbstractItemModel):
             return False
 
         log_entries = [
-            (item.address, item.command, self._item_context(item))
+            (item.address, item.command, self.item_context(item))
             for item in sorted(
                 stmt_items,
                 key=lambda it: it.address if it.address is not None else -1,
@@ -402,7 +418,7 @@ class CommandModel(QAbstractItemModel):
 
         old_addr = item.address
         old_cmd = item.command
-        context = self._item_context(item)
+        context = self.item_context(item)
 
         with script.transaction():
             updated_stmt = script.replace_statement(item.node_id, new_command)
@@ -424,7 +440,6 @@ class CommandModel(QAbstractItemModel):
         parent_index: QModelIndex,
         position: int,
         command: EventCommand,
-        address: int | None = None,
     ) -> bool:
         script = self._get_script()
         if script is None:
@@ -432,13 +447,13 @@ class CommandModel(QAbstractItemModel):
         parent_item = (
             self._root_item if not parent_index.isValid() else parent_index.internalPointer()
         )
+        container = self._resolve_container(script, parent_item)
+        if container is None:
+            return False
         ast_index = self._tree_pos_to_ast_index(parent_item, position)
+        clamped_index = min(ast_index, len(container.body))
 
         with script.transaction():
-            container = self._resolve_container(script, parent_item)
-            if container is None:
-                return False
-            clamped_index = min(ast_index, len(container.body))
             inserted_stmt = script.insert_command(container, clamped_index, command)
 
         if self._log is not None:
@@ -449,7 +464,7 @@ class CommandModel(QAbstractItemModel):
                 self._location_id,
                 inserted_addr,
                 command,
-                self._item_context(_ctx_item),
+                self.item_context(_ctx_item),
             )
 
         self._sync_all_from_backend()
@@ -537,39 +552,36 @@ class CommandModel(QAbstractItemModel):
         self,
         items: list[tuple[CommandItem, int]],
         target_index: QModelIndex,
-    ) -> None:
+    ) -> bool:
         if not items or not target_index.isValid():
-            return
+            return False
         script = self._get_script()
         if script is None:
-            return
+            return False
 
         target_item: CommandItem = target_index.internalPointer()
-        if target_item.is_section_label or target_item.is_link:
-            return
+        resolved = self._resolve_insert_target(script, target_item)
+        if resolved is None:
+            return False
+        dest_container, dest_index = resolved
 
         clipboard_items = [item for item, _ in items]
         all_have_ast = all(isinstance(it.ast_node, Statement) for it in clipboard_items)
+        if not all_have_ast and not any(it.command is not None for it in clipboard_items):
+            return False
 
         with script.transaction():
-            resolved = self._resolve_insert_target(script, target_item)
-            if resolved is None:
-                return
-            dest_container, dest_index = resolved
-
             if all_have_ast:
                 same_script = all(
-                    (ref := getattr(it, "_source_script_ref", None)) is not None
-                    and ref() is script
+                    it._source_script_ref is not None and it._source_script_ref() is script
                     for it in clipboard_items
                 )
-                external_fallbacks: dict[NodeId, tuple[int, int]] | None = None
-                if not same_script:
-                    external_fallbacks = {}
-                    _collect_external_jump_fallbacks(clipboard_items, external_fallbacks)
+                external_fallbacks: dict[NodeId, tuple[int, int]] = {}
+                _collect_external_jump_fallbacks(clipboard_items, external_fallbacks)
                 stmts_to_insert = script.clone_detached(
                     [it.ast_node for it in clipboard_items if isinstance(it.ast_node, Statement)],
                     external_fallbacks=external_fallbacks,
+                    keep_live_targets=same_script,
                 )
             else:
                 stmts_to_insert = [
@@ -578,11 +590,10 @@ class CommandModel(QAbstractItemModel):
                     if it.command is not None
                 ]
 
-            if not stmts_to_insert:
-                return
             script.insert_statements(dest_container, dest_index, stmts_to_insert)
 
         self._sync_all_from_backend()
+        return True
 
     def get_index_for_item(self, item: CommandItem | None) -> QModelIndex:
         if item == self._root_item or item is None:
@@ -638,7 +649,7 @@ class CommandModel(QAbstractItemModel):
         if role == Qt.ItemDataRole.ToolTipRole and item.is_link:
             if item.link_target is not None:
                 tgt_obj, tgt_func = item.link_target
-                return f"Shares bytecode with Obj {tgt_obj:02X} {_get_function_name(tgt_func)}"
+                return f"Shares bytecode with Obj {tgt_obj:02X} {get_function_name(tgt_func)}"
             return "Unresolved link"
         return None
 
@@ -756,27 +767,55 @@ class CommandModel(QAbstractItemModel):
         if script is None:
             return False
 
-        target_item: CommandItem = parent.internalPointer()
-        drag_item_set = {item for item, _ in self._drag_items}
-        root_node_ids = [
-            item.node_id
-            for item, _ in self._drag_items
-            if item.parent is not None
-            and item.node_id is not None
-            and not self._has_ancestor_in(item, drag_item_set)
-        ]
-        if not root_node_ids:
-            return False
-
-        with script.transaction():
+        try:
+            target_item: CommandItem = parent.internalPointer()
             resolved = self._resolve_insert_target(script, target_item)
             if resolved is None:
                 return False
             dest_container, dest_index = resolved
-            script.move_nodes(root_node_ids, dest_container, dest_index)
 
-        self._sync_all_from_backend()
-        return True
+            drag_item_set = {item for item, _ in self._drag_items}
+            root_items = [
+                item
+                for item, _ in self._drag_items
+                if item.parent is not None
+                and item.node_id is not None
+                and not self._has_ancestor_in(item, drag_item_set)
+            ]
+            root_node_ids = [item.node_id for item in root_items if item.node_id is not None]
+            if not root_node_ids:
+                return False
+
+            move_log_info = [
+                (item.node_id, item.address, item.command)
+                for item in root_items
+                if item.node_id is not None and item.command is not None
+            ]
+            target_context = self.item_context(target_item)
+
+            try:
+                with script.transaction():
+                    script.move_nodes(root_node_ids, dest_container, dest_index)
+            except CompileError as e:
+                self.editError.emit(str(e))
+                return False
+
+            if self._log is not None:
+                lay = script.layout()
+                for nid, from_addr, cmd in move_log_info:
+                    to_addr = lay.node_offset.get(nid, 0)
+                    self._log.log_command_move(
+                        self._location_id,
+                        from_addr if from_addr is not None else 0,
+                        to_addr,
+                        cmd,
+                        target_context,
+                    )
+
+            self._sync_all_from_backend()
+            return True
+        finally:
+            self._drag_items = []
 
     def change_location(self, location_id: int) -> None:
         self._location_id = location_id
@@ -791,11 +830,12 @@ class CommandModel(QAbstractItemModel):
         self._sync_all_from_backend()
         return new_obj_idx
 
-    def append_function(self, obj_id: int) -> None:
+    def append_function(self, obj_id: int) -> int:
         script = self._backend.get_script(self._location_id)
         with script.transaction():
-            script.append_function(obj_id)
+            new_func_id = script.append_function(obj_id)
         self._sync_all_from_backend()
+        return new_func_id
 
     def init_function(self, obj_id: int, func_id: int) -> None:
         script = self._backend.get_script(self._location_id)

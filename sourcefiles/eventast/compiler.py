@@ -138,6 +138,11 @@ def _resolve_slot_pointers(
             case OwnedFunction():
                 startup_ptr = func_span[(obj.uid, 0)][0]
             case EmptySlot():
+                if any(isinstance(s, OwnedFunction) for s in obj.slots[1:]):
+                    raise CompileError(
+                        f"Object {obj_idx:02X} has an EmptySlot at Startup (slot 0) "
+                        f"while owning non-Startup function slot(s)"
+                    )
                 startup_ptr = obj_start[obj.uid]
             case FunctionLink():
                 startup_ptr = _resolve_link_ptr(
@@ -383,6 +388,11 @@ def compile_event_script(script: EventScript) -> CompiledScript:
                             arg = goto_addr + 1 - target_addr
                         else:
                             # target_addr == goto_addr + 1 (mid-instruction into Goto's own arg byte)
+                            if orig_op not in GOTO_OPCODES:
+                                raise CompileError(
+                                    f"Invalid Goto opcode 0x{orig_op:02X} at node {stmt.node_id} "
+                                    f"(expected 0x10 or 0x11)"
+                                )
                             opcode = orig_op
                             arg = 0
                         if not (0 <= arg <= MAX_JUMP_OFFSET):

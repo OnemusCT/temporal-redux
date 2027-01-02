@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import enum
-from typing import ByteString
 
-from eventast import EventScript, MAX_SNES_EVENT_SIZE, script_digest as ast_script_digest
+from eventast import (
+    BytesLike,
+    CommandNode,
+    EventScript,
+    MAX_SNES_EVENT_SIZE,
+    script_digest as ast_script_digest,
+)
 from .byteops import get_value_from_bytes, to_file_ptr, to_little_endian, to_rom_ptr
 from .ctdecompress import compress, get_compressed_length, get_compressed_packet
 from .ctenums import LocID
@@ -70,7 +75,7 @@ _BETA_PROBE_VALUE = 0xC7
 _MAX_SNES_EVENT_SIZE = MAX_SNES_EVENT_SIZE
 
 
-def detect_region(rom: ByteString) -> Region:
+def detect_region(rom: BytesLike) -> Region:
     """The Region a rom's own SNES header identifies as. Any
     destination code other than Japan's is treated as USA."""
     destination_code = rom[_DESTINATION_CODE_OFFSET]
@@ -81,7 +86,7 @@ def detect_region(rom: ByteString) -> Region:
     return Region.USA
 
 
-def get_compressed_script(rom: ByteString, event_id: int) -> bytearray:
+def get_compressed_script(rom: BytesLike, event_id: int) -> bytearray:
     '''
     Gets the compressed event packet for the given event_id.
 
@@ -98,7 +103,7 @@ def get_compressed_script(rom: ByteString, event_id: int) -> bytearray:
 
 
 def get_loc_event_ptr(
-    rom: ByteString,
+    rom: BytesLike,
     loc_id: int,
     event_ptr_st: int = DEFAULT_EVENT_PTR_ST,
 ) -> int:
@@ -120,7 +125,7 @@ def get_loc_event_ptr(
     return to_file_ptr(event_ptr)
 
 
-def get_location_script(rom: ByteString, loc_id: int) -> bytearray:
+def get_location_script(rom: BytesLike, loc_id: int) -> bytearray:
     loc_data_st = 0x360000
     event_ind_st = loc_data_st + 14 * loc_id + 8
     loc_script_ind = get_value_from_bytes(rom[event_ind_st:event_ind_st + 2])
@@ -128,7 +133,7 @@ def get_location_script(rom: ByteString, loc_id: int) -> bytearray:
 
 
 def get_compressed_event_length(
-    rom: ByteString,
+    rom: BytesLike,
     loc_id: int,
     event_ptr_st: int = DEFAULT_EVENT_PTR_ST,
 ) -> int:
@@ -204,21 +209,49 @@ class ScriptManager:
         """Mark loc_id's currently-compiled script free. Returns the address
         it occupied, so write_script_to_rom() can try to reuse that exact
         spot for the replacement rather than fragmenting space elsewhere."""
-        script = self.get_script(loc_id)
         script_ptr = get_loc_event_ptr(self.fsrom.getbuffer(), loc_id, self.event_data_ptr)
         script_compr_len = self.orig_len_dict[loc_id]
 
-        spaceman = self.fsrom.space_manager
-
-        if script.modified_strings:
-            # Freeing old string tables requires cross-location reference tracking.
-            pass
-
-        spaceman.mark_block(
+        # Note: freeing old string tables requires cross-location reference tracking.
+        self.fsrom.space_manager.mark_block(
             (script_ptr, script_ptr + script_compr_len),
             FSWriteType.MARK_FREE,
         )
         return script_ptr
+
+    @staticmethod
+    def _needs_inserted_string_index(script: EventScript) -> bool:
+        """Return True if `set_string_index` will prepend a new 4-byte 0xB8 command."""
+        if not script.strings or not script.objects:
+            return False
+        return not any(
+            isinstance(stmt, CommandNode) and stmt.command.command == 0xB8
+            for stmt in script.iter_statements()
+        )
+
+    def _prepare_snes_packet(self, loc_id: LocID, script: EventScript) -> bytearray:
+        """Validate packet size, write modified strings if needed, and return packet bytes."""
+        raw_bytes = script.to_packet_bytes()
+        extra_b8 = (
+            4 if (script.modified_strings and self._needs_inserted_string_index(script)) else 0
+        )
+        if len(raw_bytes) + extra_b8 > _MAX_SNES_EVENT_SIZE:
+            raise ValueError(
+                f"Location 0x{loc_id:03X} event packet size "
+                f"(0x{len(raw_bytes) + extra_b8:X} bytes) exceeds maximum SNES buffer "
+                f"size of 0x{_MAX_SNES_EVENT_SIZE:X} bytes."
+            )
+
+        if script.modified_strings:
+            self._allocate_and_write_strings(script)
+            raw_bytes = script.to_packet_bytes()
+            if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
+                raise ValueError(
+                    f"Location 0x{loc_id:03X} event packet size "
+                    f"(0x{len(raw_bytes):X} bytes) exceeds maximum SNES buffer "
+                    f"size of 0x{_MAX_SNES_EVENT_SIZE:X} bytes."
+                )
+        return raw_bytes
 
     def _allocate_and_write_strings(self, script: EventScript) -> None:
         """Find space for `script`'s edited strings, write them out, and
@@ -274,27 +307,10 @@ class ScriptManager:
         spaceman = self.fsrom.space_manager
 
         script = self.get_script(loc_id)
-        raw_bytes = script.to_packet_bytes()
-        if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
-            raise ValueError(
-                f"Location 0x{loc_id:03X} event packet size "
-                f"(0x{len(raw_bytes):X} bytes) exceeds maximum SNES buffer "
-                f"size of 0x{_MAX_SNES_EVENT_SIZE:X} bytes."
-            )
+        raw_bytes = self._prepare_snes_packet(loc_id, script)
+        compr_event = compress(raw_bytes)
 
         freed_script_ptr = self.free_script(loc_id) if free_old else None
-
-        if script.modified_strings:
-            self._allocate_and_write_strings(script)
-            raw_bytes = script.to_packet_bytes()
-            if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
-                raise ValueError(
-                    f"Location 0x{loc_id:03X} event packet size "
-                    f"(0x{len(raw_bytes):X} bytes) exceeds maximum SNES buffer "
-                    f"size of 0x{_MAX_SNES_EVENT_SIZE:X} bytes."
-                )
-
-        compr_event = compress(raw_bytes)
 
         hint = freed_script_ptr if freed_script_ptr is not None else 0
         try:
@@ -317,16 +333,11 @@ class ScriptManager:
         placeable_ids: list[LocID] = []
         for loc_id in loc_ids:
             script = self.get_script(loc_id)
-            raw_bytes = script.to_packet_bytes()
-            if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
+            try:
+                raw_bytes = self._prepare_snes_packet(loc_id, script)
+            except ValueError:
                 unplaced.append(loc_id)
                 continue
-            if script.modified_strings:
-                self._allocate_and_write_strings(script)
-                raw_bytes = script.to_packet_bytes()
-                if len(raw_bytes) > _MAX_SNES_EVENT_SIZE:
-                    unplaced.append(loc_id)
-                    continue
             payloads[loc_id] = compress(raw_bytes)
             placeable_ids.append(loc_id)
 

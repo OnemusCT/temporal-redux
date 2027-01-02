@@ -29,10 +29,13 @@ from eventast import (
     ObjectLimitError,
     OwnedFunction,
     PacketSizeError,
+    RawConditionalNode,
     RawRelativeTarget,
     ScriptEndTarget,
+    ScriptObject,
     StatementEntryTarget,
     parse_event_script,
+    parse_flux_file,
     script_digest,
 )
 from jetsoftime.ctstrings import CTString
@@ -160,8 +163,6 @@ class TestTransactionsAndLimits:
         assert corrupt.is_corrupt
         with pytest.raises(ValueError, match="corrupt"):
             corrupt.append_object()
-        with pytest.raises(ValueError, match="corrupt"):
-            corrupt.append_empty_object()
         with pytest.raises(ValueError, match="corrupt"):
             corrupt.set_string_index(0xD80000)
 
@@ -701,18 +702,100 @@ class TestObjectsFunctionsAndLinks:
         assert script.get_owned_function(1, 0).body[0].command.args[0] == 2 * 3
         assert script.get_owned_function(2, 0).body[0].command.args[0] == 2 * 3
 
-    def test_append_empty_object_before_real_object_produces_sane_monotonic_header(self):
-        script = EventScript()
-        script.append_object([EC.return_cmd()])
-        script.append_empty_object()
-        script.append_object([EC.return_cmd()])
+    def test_empty_slot0_auto_initializes_startup_and_compiler_rejects_invalid_state(self):
+        """Initializing a non-Startup function on an object with EmptySlot at slot 0
+        auto-initializes Startup with Return; manually leaving slot 0 EmptySlot while
+        owning slot 1 is rejected by the compiler to prevent slot-swapping on round-trip."""
+        script = _make_script([EC.return_cmd()])
+        empty_obj = ScriptObject(
+            uid=script.allocate_object_id(),
+            slots=[EmptySlot(EmptyPointerStrategy.STARTUP) for _ in range(16)],
+        )
+        script.objects.append(empty_obj)
+        script.mark_dirty()
 
+        # init_function on slot 1 auto-initializes slot 0 with Return
+        script.init_function(1, 1)
+        assert isinstance(script.get_slot(1, 0), OwnedFunction)
+        assert [s.command for s in script.get_owned_function(1, 0).body] == [EC.return_cmd()]
         raw = script.to_packet_bytes()
-        lay = script.layout()
-        assert lay.slot_ptr[(0, 0)] <= lay.slot_ptr[(1, 0)] <= lay.slot_ptr[(2, 0)]
         reparsed = parse_event_script(raw)
-        assert not reparsed.is_corrupt
-        assert reparsed.to_packet_bytes() == raw
+        assert isinstance(reparsed.get_slot(1, 0), OwnedFunction)
+        assert isinstance(reparsed.get_slot(1, 1), OwnedFunction)
+
+        # Manually forcing EmptySlot at slot 0 alongside OwnedFunction at slot 1 fails compile
+        script.objects[1].slots[0] = EmptySlot(EmptyPointerStrategy.STARTUP)
+        with pytest.raises(CompileError, match="EmptySlot at Startup"):
+            script.compile()
+
+    def test_replace_statement_preserves_raw_conditional_node_and_target(self):
+        """Editing a RawConditionalNode with another conditional updates the condition
+        in place while preserving its RawConditionalNode type and jump target."""
+        script = _make_script([])
+        f0 = script.get_owned_function(0, 0)
+        mc = script.make_statement(EC.mem_copy(0x7E2600, bytearray(range(20))))
+        raw_cond = RawConditionalNode(
+            node_id=script.allocate_node_id(),
+            condition=EC.if_mem_op_value(0x7F0021, Operation.EQUALS, 1, 1, 15),
+            target=MidInstructionTarget(mc.node_id, 14),
+        )
+        ret = script.make_statement(EC.return_cmd())
+        script.insert_statements(f0, 0, [raw_cond, mc, ret])
+
+        updated_cond = EC.if_mem_op_value(0x7F0021, Operation.EQUALS, 2, 1, 0)
+        result = script.replace_statement(raw_cond.node_id, updated_cond)
+        assert result is raw_cond
+        assert isinstance(result, RawConditionalNode)
+        assert result.condition.args[1] == 2
+        assert result.target == MidInstructionTarget(mc.node_id, 14)
+        assert script.materialize_command(result).args[-1] == 15
+
+    def test_set_function_unwrapping_conditional_preserves_kept_child_targets(self):
+        """Unwrapping a conditional via set_function must keep Gotos pointing to
+        retained children intact and retarget Gotos pointing to removed nodes."""
+        script = _make_script([])
+        f0 = script.get_owned_function(0, 0)
+        child_b = script.make_statement(EC.pause(1))
+        cond = ConditionalNode(script.allocate_node_id(), EC.if_has_item(1, 0), [child_b])
+        goto_b = GotoNode(script.allocate_node_id(), NodeTarget(child_b.node_id))
+        goto_cond = GotoNode(script.allocate_node_id(), NodeTarget(cond.node_id))
+        ret = script.make_statement(EC.return_cmd())
+        script.insert_statements(f0, 0, [goto_b, goto_cond, cond, ret])
+
+        script.set_function(0, 0, [goto_b, goto_cond, child_b, ret])
+        assert goto_b.target == NodeTarget(child_b.node_id)
+        assert goto_cond.target == NodeTarget(child_b.node_id)
+        script.compile()
+
+        # Replacing a function's body with brand-new statements retargets incoming jumps to new_body[0]
+        f1 = script.init_function(0, 1)
+        old_f1_node = f1.body[0]
+        jump_to_f1 = GotoNode(script.allocate_node_id(), NodeTarget(old_f1_node.node_id))
+        script.insert_statements(script.get_owned_function(0, 0), 0, [jump_to_f1])
+        fresh_node = script.make_statement(EC.end_cmd())
+        script.set_function(0, 1, [fresh_node])
+        assert jump_to_f1.target == NodeTarget(fresh_node.node_id)
+        script.compile()
+
+    def test_insert_statements_bounds_and_shift_obj_refs_overflow_and_truncated_flux(self, tmp_path):
+        script = _make_script([EC.return_cmd()])
+        f0 = script.get_owned_function(0, 0)
+        with pytest.raises(IndexError):
+            script.insert_statements(f0, -1, [script.make_statement(EC.pause(1))])
+        with pytest.raises(IndexError):
+            script.insert_statements(f0, len(f0.body) + 1, [script.make_statement(EC.pause(1))])
+
+        # Shifting an existing high obj-ref operand >= 0xFE raises CompileError instead of OverflowError
+        bad_ref = EC.remove_object(0x7F)  # args[0] = 0xFE
+        script.insert_command(f0, 0, bad_ref)
+        with pytest.raises(CompileError, match="overflow"):
+            script.insert_copy_object(0, 0)
+
+        # Truncated .flux files raise ValueError rather than raw IndexError
+        trunc = tmp_path / "trunc.flux"
+        trunc.write_bytes(b"\x00" * 10)
+        with pytest.raises(ValueError, match="Truncated"):
+            parse_flux_file(trunc)
 
     def test_resolve_slot_target_no_recursion_and_matches_compiler_for_linked_startup(self):
         script = _make_script([EC.return_cmd()], [EC.return_cmd()])

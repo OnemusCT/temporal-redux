@@ -201,3 +201,23 @@ def test_batch_write_reports_what_it_cannot_place_instead_of_raising():
 
     assert unplaced == [0]
     assert manager.is_modified(1) is False
+
+
+def test_write_script_to_rom_oversized_after_b8_does_not_free_old_block():
+    """If adding a missing 0xB8 string-index command pushes a script past 0x1700,
+    write_script_to_rom must fail BEFORE freeing the old block or allocating strings."""
+    manager = _build_manager()
+    spaceman = manager.fsrom.space_manager
+    spaceman.mark_block((0x002000, 0x003000), FSWriteType.MARK_FREE)
+    orig_markers = list(spaceman.markers)
+
+    # 1B num_objects + 0x20 header + 0x16DD bytes of commands = 0x16FE (fits before 0xB8, overflows +4B = 0x1702)
+    script = build_script([EventCommand.pause(1)] * 0x16DD)
+    script.add_py_string("Hi!{null}")
+    manager.script_dict[0] = script
+
+    with pytest.raises(ValueError, match="0x1700"):
+        manager.write_script_to_rom(0)
+
+    # Neither the old script block nor any new string block should have changed in FreeSpace
+    assert spaceman.markers == orig_markers

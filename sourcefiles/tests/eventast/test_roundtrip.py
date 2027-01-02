@@ -140,7 +140,7 @@ class TestSyntheticRoundTrips:
         assert script.materialize_command(goto_node) == EC.jump_forward(6)
 
     def test_mid_instruction_conditional_uses_raw_conditional_node(self):
-        """Models Practice US Loc 0x013 (`0x16 If` jumping +14 bytes inside a 4E Mem Copy)."""
+        """Models a misaligned conditional (`0x16 If` jumping +14 bytes inside a 4E Mem Copy)."""
         # 0x20: 16 If (5B) with jump_bytes=15 -> target = 0x25 + 15 - 1 = 0x33 (byte +14 inside 4E at 0x25!)
         # 0x25: 4E Mem Copy (6 + 20 = 26B, spans 0x25..0x3F)
         # 0x3F: 00 Return (1B)

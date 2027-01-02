@@ -141,15 +141,6 @@ class ActivityLog:
             "changes": changes,
         })
 
-    def log_tree_discrepancy(self, location_id: int,
-                             discrepancies: list[str], trigger: str = "") -> None:
-        self._write({
-            "event": "tree_discrepancy",
-            "location": location_id,
-            "trigger": trigger,
-            "discrepancies": discrepancies,
-        })
-
     def close(self) -> None:
         if self._file:
             self._write({"event": "session_end"})
